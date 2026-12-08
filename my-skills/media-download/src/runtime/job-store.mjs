@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { normalizeSelectionPolicy } from '../core/selector.mjs';
 
 const JOB_STATUSES = new Set(['queued', 'running', 'succeeded', 'failed']);
 const COMMAND_TYPES = new Set(['open_browser', 'close_browser']);
@@ -57,6 +58,7 @@ function mapJob(row) {
     id: row.id,
     url: row.url,
     expectedVideo: parseJson(row.expected_video_json),
+    selectionPolicy: parseJson(row.selection_policy_json),
     outputDirectory: row.output_directory,
     commentsLimit: row.comments_limit ?? null,
     status: row.status,
@@ -173,13 +175,15 @@ export function createJobStore({
   ensureColumn(database, 'download_jobs', 'expected_video_json', 'TEXT');
   ensureColumn(database, 'download_jobs', 'output_directory', 'TEXT');
   ensureColumn(database, 'download_jobs', 'comments_limit', 'INTEGER');
+  ensureColumn(database, 'download_jobs', 'selection_policy_json', 'TEXT');
   ensureColumn(database, 'browser_commands', 'url', 'TEXT');
   ensureColumn(database, 'browser_commands', 'purpose', 'TEXT');
   ensureColumn(database, 'browser_commands', 'result_json', 'TEXT');
 
   return Object.freeze({
-    submitDownload({ url, expectedVideo = null, outputDirectory = null, commentsLimit = null } = {}) {
+    submitDownload({ url, expectedVideo = null, outputDirectory = null, commentsLimit = null, selectionPolicy = null } = {}) {
       if(commentsLimit!==null&&(!Number.isInteger(commentsLimit)||commentsLimit<1||commentsLimit>40))throw new TypeError('commentsLimit must be 1..40');
+      const normalizedSelection = selectionPolicy == null ? null : normalizeSelectionPolicy(selectionPolicy);
       const normalizedUrl = normalizeHttpUrl(url);
       const normalizedExpectedVideo = normalizeExpectedVideo(expectedVideo);
       const normalizedOutputDirectory = normalizeOutputDirectory(outputDirectory);
@@ -187,14 +191,15 @@ export function createJobStore({
       const timestamp = nowIso(clock);
       database.prepare(`
         INSERT INTO download_jobs (
-          id, url, expected_video_json, output_directory, comments_limit, status, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?)
+          id, url, expected_video_json, output_directory, comments_limit, selection_policy_json, status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?)
       `).run(
         id,
         normalizedUrl,
         JSON.stringify(normalizedExpectedVideo),
         normalizedOutputDirectory,
         commentsLimit,
+        normalizedSelection == null ? null : JSON.stringify(normalizedSelection),
         timestamp,
         timestamp,
       );

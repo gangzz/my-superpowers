@@ -31,4 +31,7 @@ if (!outputDirectory) {
   } finally {
     runtime.store.close();
   }
+  // The host owns this CLI process. Drain the result before exiting after Chrome and SQLite close.
+  await new Promise(resolve => process.stdout.write('', resolve));
+  process.exit(0);
 }

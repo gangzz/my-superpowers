@@ -23,6 +23,18 @@ export function normalizeSelectionPolicy(overrides = {}) {
   for (const name of ['preferCombined', 'requireAudio', 'allowMux']) {
     if (typeof policy[name] !== 'boolean') throw new TypeError(`${name} must be boolean`);
   }
+  if (overrides.subtitles != null || overrides.omitVideo != null) {
+    policy.subtitles = overrides.subtitles ?? false;
+    policy.omitVideo = overrides.omitVideo ?? false;
+    policy.allowAutomaticSubtitles = overrides.allowAutomaticSubtitles ?? true;
+    policy.subtitleLanguages = overrides.subtitleLanguages ?? ['original'];
+    for (const name of ['subtitles', 'omitVideo', 'allowAutomaticSubtitles']) {
+      if (typeof policy[name] !== 'boolean') throw new TypeError(name + ' must be boolean');
+    }
+    if (!Array.isArray(policy.subtitleLanguages) || !policy.subtitleLanguages.length || policy.subtitleLanguages.some(x => typeof x !== 'string' || !/^(original|[A-Za-z0-9-]+)$/.test(x))) throw new TypeError('subtitleLanguages is invalid');
+    if (policy.omitVideo && !policy.subtitles) throw new TypeError('omitVideo requires subtitles');
+    policy.subtitleLanguages = Object.freeze([...new Set(policy.subtitleLanguages)]);
+  }
   return Object.freeze(policy);
 }
 
@@ -78,7 +90,7 @@ function rankAudio(candidates, policy) {
   ));
 }
 
-export function selectAssets(manifest, overrides = {}) {
+function selectPrimaryAssets(manifest, overrides = {}) {
   validateManifest(manifest);
   const policy = normalizeSelectionPolicy(overrides);
 
@@ -113,4 +125,23 @@ export function selectAssets(manifest, overrides = {}) {
   )[0];
   if (!selectedAudio) throw new Error('Video post has no usable audio asset');
   return Object.freeze({ assets: [selectedVideo, selectedAudio], postprocess: ['mux'], policy });
+}
+
+export function selectAssets(manifest, overrides = {}) {
+  validateManifest(manifest);
+  const policy = normalizeSelectionPolicy(overrides);
+  if (!policy.subtitles) return selectPrimaryAssets(manifest, overrides);
+  const captions = manifest.assets.filter(a => a.kind === 'subtitle' && (!a.automatic || policy.allowAutomaticSubtitles));
+  const chosen = [];
+  for (const language of policy.subtitleLanguages) {
+    const candidates = captions.filter(a => language === 'original' ? a.isOriginal : a.language === language || a.language.startsWith(language + '-'));
+    candidates.sort((a,b) => Number(a.automatic) - Number(b.automatic) || a.id.localeCompare(b.id));
+    if (!candidates.length) throw Object.assign(new Error('Requested subtitles are not available: ' + language), {code:'subtitles_unavailable'});
+    if (!chosen.some(a => a.id === candidates[0].id)) chosen.push(candidates[0]);
+  }
+  // Keep ordinary video selection when a video is available. Omission belongs
+  // to the frozen transfer plan, not to the source content's actual type.
+  const primary = manifest.assets.some(hasVideo) || !policy.omitVideo
+    ? selectPrimaryAssets(manifest, policy.omitVideo ? {...overrides, requireAudio:false} : overrides) : {assets:[],postprocess:[]};
+  return Object.freeze({assets:[...primary.assets,...chosen],postprocess:primary.postprocess,policy});
 }

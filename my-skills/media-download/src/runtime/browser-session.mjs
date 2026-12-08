@@ -85,7 +85,20 @@ export class BrowserSession {
   async close() {
     if (!this.context) return { closed: false };
     const context = this.context;
-    await context.close();
+    const browser = context.browser?.();
+    if (!browser) {
+      await context.close();
+    } else if (browser.isConnected()) {
+      let onDisconnected;
+      const disconnected = new Promise(resolve => { onDisconnected = resolve; });
+      browser.once('disconnected', onDisconnected);
+      try {
+        // A persistent context can disconnect before acknowledging its own close.
+        await Promise.race([context.close(), disconnected]);
+      } finally {
+        browser.off('disconnected', onDisconnected);
+      }
+    }
     this.context = null;
     this.headless = null;
     this.manualPage = null;

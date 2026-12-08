@@ -4,6 +4,7 @@ import { join } from 'node:path';
 
 import { createExtractorRegistry } from '../core/registry.mjs';
 import { bilibiliExtractor } from '../extractors/bilibili.mjs';
+import { youtubeExtractor } from '../extractors/youtube.mjs';
 import { xExtractor } from '../extractors/x.mjs';
 import { douyinExtractor } from '../extractors/douyin.mjs';
 import { BrowserHost } from './browser-host.mjs';
@@ -23,7 +24,7 @@ export function createDefaultMediaDownloadRuntime({
   outputDirectory = join(homedir(), 'Downloads'),
   executablePath = defaultChromePath(),
   launchOptions = { viewport: { width: 1440, height: 960 } },
-  extractors = [douyinExtractor, bilibiliExtractor, xExtractor],
+  extractors = [douyinExtractor, bilibiliExtractor, xExtractor, youtubeExtractor],
   onEvent,
 } = {}) {
   const paths = runtimePaths(stateRoot);

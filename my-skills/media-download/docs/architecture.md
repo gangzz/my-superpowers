@@ -23,7 +23,7 @@ URL 是用户唯一必须提供的输入。站点 Extractor 识别作品的实�
 - `MediaManifest`：不可变的事实快照，包含来源身份、可取得的作者、发布内容与互动数据、内容类型、候选资源、媒体属性、访问模式和证据引用。
 - `SelectionPolicy`：与站点无关的用户偏好。v0.1 内置策略为：当前播放器资源、音视频合并优先、必须有音频；没有当前标记时回退到最低合并资源，合并资源不可用时允许封装分离轨道。
 - `DownloadPlan`：一次调用中冻结的资源选择与传输计划。
-- `DownloadJob`：由 SQLite 队列管理的持久化单 URL 执行状态，与 Manifest 分离；可携带本次任务的绝对 `outputDirectory`。
+- `DownloadJob`：由 SQLite 队列管理的持久化单 URL 执行状态，与 Manifest 分离；可携带本次任务的绝对 `outputDirectory` 与可选 `selectionPolicy`。
 
 普通 `DownloadJob` 只要求 URL。调用者显式指定输出目录时，提交入口把它解析成绝对路径并写入 `outputDirectory`；目录随 Job 持久化，BrowserHost 不按自身启动位置重解释。未指定时沿用 Host 默认目录。人工选择清晰度后，调用者可以把 `close_browser()` 返回的 `{width, height}` 作为可选 `expectedVideo` 提交；Extractor 和 Verifier 必须验证实际结果，不匹配时以 `quality_not_applied` 失败。
 
@@ -37,10 +37,24 @@ queued -> running -> succeeded | failed
 
 任务失败后保留错误码和错误信息，队列继续处理下一个任务。调用者选择再次下载时提交一个新 Job，新 Job 排在队尾。
 
+## 字幕资源与选择
+
+`Content.kind` 仍表示原作品类型。视频作品附带字幕时，`Asset.kind=subtitle`，同时要求 `language`、`format=vtt`、`automatic` 与 `isOriginal`；不是新增一种作品类型。Extractor 只报告平台已有字幕，不执行翻译或转写。
+
+字幕选择偏好为 `subtitles`、`subtitleLanguages`（默认 `['original']`）、`allowAutomaticSubtitles`（默认 true）、`omitVideo`（默认 false）。只有请求字幕时启用这些选项；默认媒体策略保持兼容。每个语言请求优先作者提供的轨道，再选允许的自动轨道；任何请求缺失都在传输前失败。
+
+Selector 在候选可得时仍选出视频。`omitVideo` 时不要求被省略的视频具有音轨；只有字幕候选可得时也可完成字幕任务。DownloadPlan 才移除音视频传输及封装动作，作品身份保持不变。不是先下载音视频再删除。`omitVideo` 不能脱离字幕请求单独使用。
+
+SQLite 通过可空 `selection_policy_json` 列持久化策略，旧库启动时加列，旧 Job 保持 null。字幕由 `subtitle-delivery.mjs` 使用共享传输写入 `.partial`，单文件上限5MiB。字幕校验器检查 UTF-8、WebVTT 头、时间码顺序、有效区间及非空段落，允许平台自动字幕的时间重叠；通过后计算 SHA256 并改名。它不证明文字与原音频一致。
+
+只下字幕的结果含 `videoOmitted=true`、`outputPaths` 和 `subtitles`；不返回虚构的 MP4。字幕来源记录 schema v3 使用 `*.vtt.source.json`，保存规范来源、作品信息、字幕语言与生成方式、校验摘要及省略视频的选择依据，不保存签名下载地址或请求头。旧 MP4 记录仍是 schema v2。
+
+视频加字幕任务先验证字幕，再执行原媒体链路。任一必需交付失败时清理本次任务新建的字幕、来源记录和临时文件，保留既有文件。只下字幕且同时请求评论时返回 `unsupported_mode`，不为评论打开浏览器。
+
 ## 浏览器运行时
 
 - `BrowserHost`：唯一持有 Patchright 对象的 Node 进程。它获取默认 Profile 的文件锁并串行领取 `DownloadJob`；Extractor 需要浏览器时启动一个 Persistent `BrowserContext`，队列排空后关闭浏览器并释放锁。
-- `BrowserSession`：`BrowserHost` 内部的一次运行记录，覆盖一次队列排空过程。Host 按 Extractor 的 `headless-verified` 能力选择无头模式；其余浏览器 Extractor 保持可见。模式改变仅发生在任务页面关闭后，先关闭旧 Context，再以同一 Profile 重开，文件锁全程保留。人工接管始终要求可见模式，接管打开时不切到 Headless。
+- `BrowserSession`：`BrowserHost` 内部的一次运行记录，覆盖一次队列排空过程。Host 按 Extractor 的 `headless-verified` 能力选择无头模式；其余浏览器 Extractor 保持可见。Extractor 可按本次 Job 声明是否需要浏览器，例如 YouTube 的纯字幕任务。模式改变仅发生在任务页面关闭后，先关闭旧 Context，再以同一 Profile 重开，文件锁全程保留。人工接管始终要求可见模式，接管打开时不切到 Headless。
 - `JobPage`：每个下载任务独占的页面。任务开始时创建，任务结束后关闭。
 - 默认 Profile：代表本机的 media-download 浏览器身份，供所有站点共享。用户明确需要另一套浏览器身份时新增 Profile。
 
@@ -75,10 +89,11 @@ Profile 文件锁覆盖 BrowserHost 持有 Persistent Context 的完整周期。
 - `direct-http`：Node HTTP 客户端凭明确的请求材料即可获取资源。
 - `browser-session`：共享受管浏览器会话的请求客户端即可完成，不需要完整页面执行环境。
 - `browser-page`：请求必须在真实运行的页面环境中发起或经由该环境传输。
+- `browser-playback`：从目标播放页接收的音视频分段组装媒体，按轨道核对完整时间轴后封装，并完整解码核验。当前用于 YouTube。
 
 Extractor 只声明访问要求，由共享规划器选择匹配的 Transport 实现。资源发现过程即使使用浏览器，最终选中的资源仍可能通过普通 HTTP 传输。
 
-当前生产运行时实现 `browser-session`、`browser-page` 和 `direct-http`。X Extractor 通过 yt-dlp 发现公开 MP4，NodeHttpTransport 复用有界 Range 流实现并提供空 Cookie 源，无需浏览器。音频与图文也只有 Manifest 和选择契约，尚未形成端到端交付能力。
+X Extractor 通过 yt-dlp 发现公开 MP4，NodeHttpTransport 复用有界 Range 流实现并提供空 Cookie 源。YouTube 视频从可见任务页的播放器取得音视频分段，纯字幕任务保持独立 HTTP 链路，详见对应 Extractor 文档。音频与图文目前只有资源契约。
 
 ## 媒体来源记录
 

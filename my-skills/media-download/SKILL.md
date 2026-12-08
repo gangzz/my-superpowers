@@ -1,6 +1,6 @@
 ---
 name: media-download
-description: 下载用户指定的单个公开媒体作品，通过已注册的站点 Extractor 发现资源、选择可用版本、验证本地文件并保存来源记录。当前生产支持抖音、B 站和 X（Twitter）公开视频；不用于账号批量采集、信息流、搜索结果采集、直播或直接转写。可选采集同作品最多 40 条公开一级评论。
+description: 下载用户指定的单个公开媒体作品，通过已注册的站点 Extractor 发现资源、选择可用版本、验证本地文件并保存来源记录。支持抖音、B 站、X（Twitter）与 YouTube 的单个公开视频，以及 YouTube 字幕；不用于账号批量采集、信息流、搜索结果采集、直播或直接转写。可选采集同作品最多 40 条公开一级评论。
 ---
 
 # 通用媒体下载
@@ -29,7 +29,7 @@ node scripts/setup.mjs --install
 - `MediaManifest` 记录已发现的事实和访问要求；用户偏好属于 `SelectionPolicy`，执行状态属于 `DownloadJob`。
 - Selector 与站点无关。内置策略先选择当前播放器使用的音视频合并资源；没有当前标记时回退到最低合并资源，只有合并资源不可用时才允许视频轨和音频轨无损封装。
 - 图文作品的框架契约要求完整且有序的图片集合，实际支持范围以下文为准。
-- Transport 共享执行 `DownloadPlan`；Extractor 声明 `direct-http`、`browser-session` 或 `browser-page` 访问要求。
+- Transport 共享执行 `DownloadPlan`；Extractor 声明 `direct-http`、`browser-session`、`browser-page` 或 `browser-playback` 访问要求。
 - `browser-page` 传输使用页面 `fetch` 取得响应流；`browser-session` 使用当前 Context 的会话材料按 Range 分段请求。两者都按 Node 写流背压写入 `.partial`，不缓存完整媒体正文。
 - 所有需要浏览器的任务共享本机默认 Profile，由唯一 `BrowserHost` 持有 Persistent Context 并串行执行；调用进程提交 `DownloadJob`。
 - 用户明确要求自己选择清晰度时，调用者先用同一 Profile 打开作品，用户选好后关闭浏览器并取得当前视频尺寸，再提交带可选期望尺寸的新 Job；人工选择不增加 Job 状态。
@@ -38,13 +38,16 @@ node scripts/setup.mjs --install
 - 抖音普通下载默认 Headless，不弹出窗口；B 站仍使用可见模式。混合队列在任务结束后关闭旧 Context，再以同一 Profile 切换模式，不并行打开该 Profile。不要因 Headless 失败自动改成可见模式或重试；按原错误和人工接管流程处理。
 - Headless 不等于匿名：沿用本 Skill 的专用 Profile，不读取主 Chrome；本次只验证了匿名公开视频样本，评论仍可能返回 `unavailable`，不能承诺登录态和所有作品都已覆盖。
 - 需要浏览器的 Extractor 初始状态为 `visible-required`，通过自身实机等价性验证后升级为 `headless-verified`。登录和 CAPTCHA 使用可见人机接管。
-- Verifier 通过后报告成功。
+- 字幕是 `Asset.kind=subtitle`，作品仍是 `Content.kind=video`；字幕请求与语言属于 `SelectionPolicy`。只要视频候选可得，Selector 仍选出视频；`omitVideo` 在 DownloadPlan 中移除音视频传输和封装，不先下载再删除。
+- Verifier 通过后报告成功。视频使用 ffprobe；字幕校验 UTF-8、WebVTT 文件头、时间码、非空正文和 SHA256。字幕校验只证明文件结构有效，不证明原字幕准确。
 
 ## 当前支持与运行
 
 当前生产 Extractor 支持以下入口：
 
 - X（Twitter）：`x.com/<作者>/status/<ID>`、`twitter.com` 等价链接及 `i/web/status/<ID>`。通过本机 `yt-dlp` 解析公开单视频推文，生成 Manifest，再由共享 HTTP Range 传输和 Verifier 交付 MP4。运行前额外执行 `node scripts/setup.mjs --check-x`；缺少 yt-dlp 时单独准备该工具，setup 不安装它。无需浏览器或登录 Profile，忽略 yt-dlp 用户配置；暂不支持需登录的作品、图文、多视频推文、直播、HLS-only 和评论。详细实现与验证边界见 [docs/extractors/x.md](docs/extractors/x.md)。
+
+- YouTube：接受单个 `watch?v=`、`youtu.be`、`shorts` 或 `embed` 作品。视频由任务的可见 Chrome 播放页取得音视频分段，核对完整时间轴及全片解码后保存 MP4。只下字幕沿用独立 HTTP 路径，额外执行 `node scripts/setup.mjs --check-youtube` 检查 `yt-dlp`。同时请求视频和字幕时使用各自路径。详见 [YouTube 运行说明](docs/extractors/youtube.md)。
 
 - 抖音：单个公开视频长链接、带 `modal_id` 的作品链接，以及最终能跳转到单作品页的抖音短链。Extractor 按作品 ID 定位目标 `RENDER_DATA` 对象，直接从该对象生成资源候选；正式下载不监听页面网络。
 - B 站：`www.bilibili.com/video/<BV号>/` 和等价的 `m.bilibili.com` 单个公开视频链接。Extractor 优先使用页面自身发出的目标 `playurl` 响应；共享 Context 后续页面不再发出该响应时，通过页面会话显式调用公开 `view` 与 `player/playurl` 接口，并再次校验 BV 号、分 P CID 和 DASH 轨道。它不导入或接收开发期 NetworkProbe。
@@ -75,6 +78,23 @@ node scripts/host.mjs
 
 没有逐任务目录的 Job 使用 Host 默认目录；`node scripts/host.mjs --output '/绝对路径'` 只覆盖这个回退值，也兼容迁移前的旧 Job。成功结果包含视频路径和同名的 `*.mp4.source.json`；来源记录保存规范作品身份、Extractor 已确认的作者与发布内容、可取得的非播放量互动快照，以及 SHA256、大小、时长、尺寸和音轨确认。`downloadedAt` 同时表示本次互动快照时间，不另建采集时间。失败结果保留错误码与错误信息，由调用者决定是否重新提交新 Job。
 
+## YouTube 字幕文件
+
+只保存字幕时，提交并运行 Host：
+
+```sh
+node scripts/submit.mjs 'https://www.youtube.com/watch?v=作品ID' --subtitles-only --output '/绝对路径/字幕'
+node scripts/host.mjs
+```
+
+默认请求原语言字幕，优先作者提供的字幕，其次原语言自动字幕。通过 `--subtitle-languages en,zh-Hans` 请求指定语言；每种语言都须有可用轨道，否则以 `subtitles_unavailable` 失败，不伪造空文件。`--no-auto-subtitles` 禁用自动字幕。提取器不把 YouTube 机器翻译轨道当作原语言字幕，也不执行翻译。
+
+`--subtitles` 表示同时请求媒体和字幕；`--subtitles-only` 表示选择作品资源后，下载计划只传输字幕，不请求音视频正文、不封装 MP4。未带字幕参数时沿用原有媒体下载行为。其他站点尚未报告字幕候选，不能承诺支持其字幕下载。
+
+成功结果的 `subtitles` 数组列出完整 VTT 路径、语言、作者提供／自动生成标记、段数、字节数与 SHA256；字幕旁生成 `*.vtt.source.json` 来源记录。字幕保留取得的完整时间码和正文，不截成摘要。这里只校验字幕文件，未核对原音频或画面；字幕不存在或传输失败会如实失败。只下字幕时不采集评论，若同时请求评论，返回 `unsupported_mode`。
+
+下载不改变内容权利状态；此 Skill 负责取得和验证文件，下游翻译或其他使用按原材料来源判断。
+
 ## 可选评论快照
 
 用户要求评论时，提交 `node scripts/submit.mjs <作品URL> --output <目录> --comments 40`，上限可设为 1–40；不传参数沿用仅下载媒体的行为。评论由同一个 BrowserHost 在已核实作品身份的任务页采集，不另开 Profile，不使用开发探针或签名接口。
@@ -89,7 +109,7 @@ node scripts/host.mjs
 
 `captcha` / `login_required` 是站点访问状态，和运行命令的权限审批分开。收到这些错误时，先核对可见页面；隐藏挂件或文案中出现“验证码”不足以证明需要人工验证。不要绕过真实验证码。
 
-以下人工接管适用于使用共享浏览器的 Extractor。X 的公开解析失败返回 `x_extraction_failed`，先检查作品可用性、网络和 yt-dlp 版本；当前 X 适配器不导入登录态，也不通过共享浏览器恢复。
+以下人工接管适用于使用共享浏览器的 Extractor。X 的公开解析失败返回 `x_extraction_failed`，先检查作品可用性、网络和 yt-dlp 版本；当前 X 适配器不导入登录态，也不通过共享浏览器恢复。YouTube 视频沿用 Skill 专用浏览器；只有页面明确要求登录时，才按下列步骤打开登录窗口。字幕解析仍以公开访问为限。
 
 确认需要用户操作时：
 

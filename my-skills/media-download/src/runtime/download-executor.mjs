@@ -7,6 +7,7 @@ import {
 } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 
+import { deliverSubtitles, removeSubtitleOutputs } from './subtitle-delivery.mjs';
 import { collectDouyinComments } from '../extractors/douyin-comments.mjs';
 
 import { validateManifest } from '../core/contracts.mjs';
@@ -15,6 +16,7 @@ import { selectAssets } from '../core/selector.mjs';
 import { verifyExpectedVideo } from '../core/video-verification.mjs';
 import { NodeHttpTransport } from '../transports/node-http.mjs';
 import { BrowserPageTransport } from '../transports/browser-page.mjs';
+import { YouTubePlaybackTransport } from '../transports/youtube-playback.mjs';
 import { BrowserSessionTransport } from '../transports/browser-session.mjs';
 import { inspectMediaFile, muxMediaFiles, sha256File } from './media-files.mjs';
 
@@ -56,7 +58,9 @@ export function createDownloadExecutor({
   registry,
   outputDirectory,
   browserPageTransport = new BrowserPageTransport(),
+  youtubePlaybackTransport = new YouTubePlaybackTransport(),
   nodeHttpTransport = new NodeHttpTransport(),
+  subtitleHttpTransport = new NodeHttpTransport({maxBytes:5*1024*1024}),
   browserSessionTransport = new BrowserSessionTransport(),
   inspect = inspectMediaFile,
   mux = muxMediaFiles,
@@ -73,6 +77,9 @@ export function createDownloadExecutor({
     if (transfer.transport === 'NodeHttpTransport') {
       return nodeHttpTransport.transfer({ access: transfer.access, partialPath });
     }
+    if (transfer.transport === 'YouTubePlaybackTransport') {
+      return youtubePlaybackTransport.transfer({ page, access: transfer.access, partialPath });
+    }
     if (transfer.transport === 'BrowserPageTransport') {
       return browserPageTransport.transfer({ page, access: transfer.access, partialPath });
     }
@@ -82,23 +89,9 @@ export function createDownloadExecutor({
     throw codedError('transport_unavailable', `Transport is not implemented: ${transfer.transport}`);
   }
 
-  return Object.freeze({
-    requiresBrowser({ job } = {}) {
-      return registry.match(job?.url).browserCapability !== 'no-browser';
-    },
-
-    prefersHeadless({ job } = {}) {
-      return registry.match(job?.url).browserCapability === 'headless-verified';
-    },
-
-    resolveManualEntry({ job } = {}) {
+  async function executeMediaDownload({ job, page, context, preparedManifest, preparedSelection } = {}) {
       const extractor = registry.match(job?.url);
-      return extractor.manualEntryUrl ? extractor.manualEntryUrl({ job }) : job.url;
-    },
-
-    async executeDownload({ job, page, context } = {}) {
-      const extractor = registry.match(job?.url);
-      const manifest = validateManifest(await extractor.extract({
+      const manifest = preparedManifest ?? validateManifest(await extractor.extract({
         url: job.url,
         job,
         page,
@@ -108,7 +101,7 @@ export function createDownloadExecutor({
         try{comments=await collectComments({page,source:manifest.source,limit:job.commentsLimit,clock})}
         catch{comments={schemaVersion:1,source:{...manifest.source},capturedAt:new Date(clock()).toISOString(),requestedLimit:job.commentsLimit,sortLabel:'平台默认（未切换排序）',includesReplies:false,status:'unavailable',reason:'comment_collection_failed',items:[]}}
       }
-      const selection = selectAssets(manifest);
+      const selection = preparedSelection ?? selectAssets(manifest, job.selectionPolicy ?? {});
       const plan = createDownloadPlan({ manifest, selection });
       const outputRoot = resolve(job.outputDirectory ?? defaultOutputRoot);
       mkdirSync(outputRoot, { recursive: true });
@@ -151,6 +144,7 @@ export function createDownloadExecutor({
         const sha256 = await digest(finalPartialPath);
         const transportNames = [...new Set(plan.transfers.map(({ transport }) => ({
           BrowserPageTransport: 'browser-page-stream',
+          YouTubePlaybackTransport: 'youtube-browser-playback',
           BrowserSessionTransport: 'browser-session-range-stream',
           NodeHttpTransport: 'direct-http-stream',
         })[transport] ?? transport))];
@@ -214,6 +208,43 @@ export function createDownloadExecutor({
           for (const path of [finalPartialPath, ...temporaryPaths]) removeOwnedFile(path);
         }
       }
+  }
+
+  return Object.freeze({
+    requiresBrowser({ job } = {}) {
+      const extractor = registry.match(job?.url);
+      return extractor.requiresBrowser?.({ job }) ?? extractor.browserCapability !== 'no-browser';
     },
+
+    prefersHeadless({ job } = {}) {
+      return registry.match(job?.url).browserCapability === 'headless-verified';
+    },
+
+    resolveManualEntry({ job } = {}) {
+      const extractor = registry.match(job?.url);
+      return extractor.manualEntryUrl ? extractor.manualEntryUrl({ job }) : job.url;
+    },
+
+    async executeDownload(input = {}) {
+      const {job,page,context}=input;
+      if (!job?.selectionPolicy?.subtitles) return executeMediaDownload(input);
+      const extractor=registry.match(job.url);
+      const manifest=validateManifest(await extractor.extract({url:job.url,job,page}));
+      const selection=selectAssets(manifest,job.selectionPolicy);
+      const plan=createDownloadPlan({manifest,selection});
+      const subtitles=await deliverSubtitles({manifest,plan,outputDirectory:resolve(job.outputDirectory??defaultOutputRoot),
+        transfer:args=>args.transfer.transport==='NodeHttpTransport'
+          ? subtitleHttpTransport.transfer({access:args.transfer.access,partialPath:args.partialPath})
+          : transferAsset({...args,page,context}),digest,clock});
+      try {
+        if (selection.policy.omitVideo) return Object.freeze({
+          contentId:manifest.source.contentId,outputPaths:subtitles.map(s=>s.path),subtitles,
+          videoOmitted:true,commentsStatus:job.commentsLimit?'unsupported_mode':undefined});
+        const mediaSelection={...selection,assets:selection.assets.filter(a=>a.kind!=='subtitle')};
+        const result=await executeMediaDownload({...input,preparedManifest:manifest,preparedSelection:mediaSelection});
+        return Object.freeze({...result,subtitles,videoOmitted:false});
+      } catch(error) {removeSubtitleOutputs(subtitles);throw error;}
+    },
+
   });
 }

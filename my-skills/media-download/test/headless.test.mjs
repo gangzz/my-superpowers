@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -74,4 +75,27 @@ test('Context 关闭失败时不启动另一模式', async t => {
   await assert.rejects(session.open({ headless: false }), /close failed/);
   assert.equal(launches, 1);
   assert.equal(session.headless, true);
+});
+
+test('persistent Chrome may disconnect before acknowledging close', async t => {
+  const { root } = setup(t);
+  const browser = new EventEmitter();
+  browser.isConnected = () => true;
+  const session = new BrowserSession({
+    profilePath: root,
+    driver: { async launchPersistentContext() {
+      return {
+        pages: () => [],
+        browser: () => browser,
+        close() {
+          queueMicrotask(() => browser.emit('disconnected'));
+          return new Promise(() => {});
+        },
+      };
+    } },
+  });
+  await session.open();
+  assert.deepEqual(await session.close(), { closed: true });
+  assert.equal(session.context, null);
+  assert.equal(browser.listenerCount('disconnected'), 0);
 });

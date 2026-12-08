@@ -1,6 +1,6 @@
 const CONTENT_KINDS = new Set(['video', 'audio', 'image-set']);
-const ASSET_KINDS = new Set(['video', 'audio', 'image']);
-const ACCESS_MODES = new Set(['direct-http', 'browser-session', 'browser-page']);
+const ASSET_KINDS = new Set(['video', 'audio', 'image', 'subtitle']);
+const ACCESS_MODES = new Set(['direct-http', 'browser-session', 'browser-page', 'browser-playback']);
 const BROWSER_CAPABILITIES = new Set(['no-browser', 'visible-required', 'headless-verified']);
 const ACCESS_STATES = new Set(['ready', 'login_required', 'captcha', 'unavailable']);
 const ENGAGEMENT_FIELDS = new Set(['likeCount', 'favoriteCount', 'commentCount', 'shareCount']);
@@ -36,6 +36,9 @@ export function validateExtractor(extractor) {
   if (typeof extractor?.extract !== 'function') throw new TypeError('extractor.extract must be a function');
   if (!BROWSER_CAPABILITIES.has(extractor?.browserCapability)) {
     throw new TypeError('extractor.browserCapability is invalid');
+  }
+  if (extractor.requiresBrowser != null && typeof extractor.requiresBrowser !== 'function') {
+    throw new TypeError('extractor.requiresBrowser must be a function');
   }
   if (extractor.detectAccessState != null && typeof extractor.detectAccessState !== 'function') {
     throw new TypeError('extractor.detectAccessState must be a function');
@@ -97,6 +100,19 @@ export function validateManifest(manifest) {
     ids.add(id);
     if (!ASSET_KINDS.has(asset?.kind)) throw new TypeError(`asset.kind is invalid: ${id}`);
     if (!ACCESS_MODES.has(asset?.access?.mode)) throw new TypeError(`asset.access.mode is invalid: ${id}`);
+    if (asset.access.mode === 'browser-playback') {
+      if (asset.kind !== 'video' || manifest.source.site !== 'youtube'
+        || asset.access.contentId !== manifest.source.contentId
+        || asset.access.url !== manifest.source.canonicalUrl
+        || !(asset.access.duration > 0) || !Number.isFinite(asset.access.duration)) {
+        throw new TypeError('browser playback requires a known YouTube video and duration');
+      }
+    }
+    if (asset.kind === 'subtitle') {
+      requiredString(asset.language, 'subtitle.language');
+      if (asset.format !== 'vtt') throw new TypeError('subtitle.format must be vtt');
+      if (typeof asset.automatic !== 'boolean' || typeof asset.isOriginal !== 'boolean') throw new TypeError('subtitle provenance flags required');
+    }
     if (asset.isCurrent != null && typeof asset.isCurrent !== 'boolean') {
       throw new TypeError(`asset.isCurrent must be boolean: ${id}`);
     }
