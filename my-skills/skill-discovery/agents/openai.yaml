@@ -1,0 +1,6 @@
+interface:
+  display_name: "寻找与评价 Skill"
+  short_description: "从国内外渠道寻找合适的 Skill，核实源码、热度、维护和使用反馈"
+  default_prompt: "使用 $skill-discovery 帮我找能发现商业海报参考图的 Skill，说明推荐理由、来源和未验证项。"
+policy:
+  allow_implicit_invocation: false
