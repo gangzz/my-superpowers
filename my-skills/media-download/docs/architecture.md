@@ -40,7 +40,7 @@ queued -> running -> succeeded | failed
 ## 浏览器运行时
 
 - `BrowserHost`：唯一持有 Patchright 对象的 Node 进程。它获取默认 Profile 的文件锁并串行领取 `DownloadJob`；Extractor 需要浏览器时启动一个 Persistent `BrowserContext`，队列排空后关闭浏览器并释放锁。
-- `BrowserSession`：`BrowserHost` 内部的一次运行记录，覆盖一次队列排空过程。
+- `BrowserSession`：`BrowserHost` 内部的一次运行记录，覆盖一次队列排空过程。Host 按 Extractor 的 `headless-verified` 能力选择无头模式；其余浏览器 Extractor 保持可见。模式改变仅发生在任务页面关闭后，先关闭旧 Context，再以同一 Profile 重开，文件锁全程保留。人工接管始终要求可见模式，接管打开时不切到 Headless。
 - `JobPage`：每个下载任务独占的页面。任务开始时创建，任务结束后关闭。
 - 默认 Profile：代表本机的 media-download 浏览器身份，供所有站点共享。用户明确需要另一套浏览器身份时新增 Profile。
 
@@ -60,6 +60,8 @@ close_browser() -> { selectedVideo }
 
 清晰度选择发生在 DownloadJob 创建之前。人工浏览器打开期间 BrowserHost 暂停领取下载任务；用户确认并关闭浏览器后，调用者才提交普通 Job，因此不引入等待人工、继续任务或取消任务状态。
 
+人工浏览器打开成功时，命令结果记录 `requiresUserAction` 和 `manualTimeoutMs`，Host 同时发出 `manual_open` 事件供调用者立即交互。调用者的具体提示与完成／取消步骤以 `SKILL.md`“人工接管与退出”为准。默认等待上限为10分钟；窗口被关闭或超时后，Host 发出 `manual_window_closed` 或 `manual_timeout`，退出并执行正常 Context／Profile 清理，已排队但未领取的 Job 保持 queued。打开成功只表示窗口已打开，不表示验证通过；超时不产生用户确认，也不自动重试。
+
 Profile 文件锁覆盖 BrowserHost 持有 Persistent Context 的完整周期。残留锁在确认原持有进程已退出且 Profile 未被 Chrome 使用后恢复。
 
 ## 开发探针边界
@@ -76,7 +78,7 @@ Profile 文件锁覆盖 BrowserHost 持有 Persistent Context 的完整周期。
 
 Extractor 只声明访问要求，由共享规划器选择匹配的 Transport 实现。资源发现过程即使使用浏览器，最终选中的资源仍可能通过普通 HTTP 传输。
 
-当前生产运行时只实现 `browser-session` 和 `browser-page`；`direct-http` 仍是扩展契约。音频与图文也只有 Manifest 和选择契约，尚未形成端到端交付能力。
+当前生产运行时实现 `browser-session`、`browser-page` 和 `direct-http`。X Extractor 通过 yt-dlp 发现公开 MP4，NodeHttpTransport 复用有界 Range 流实现并提供空 Cookie 源，无需浏览器。音频与图文也只有 Manifest 和选择契约，尚未形成端到端交付能力。
 
 ## 媒体来源记录
 
@@ -128,3 +130,9 @@ unavailable
 ## 运行时归属
 
 已安装代码位于 Skill 安装目录。本机状态位于 `~/.codex/state/media-download/`，只包含 `jobs.sqlite`、`profiles/default/` 和 `locks/`。重新安装 Skill 不复制或删除浏览器身份与任务状态；最终下载文件和来源记录属于用户产物，不进入状态目录。
+
+## 可选评论附件
+
+`DownloadJob.commentsLimit` 为可空的 1–40 整数，随 SQLite 持久化；旧 Job 和未显式要求评论的调用均为 null。提交入口接受 `--comments N`。执行器在 Extractor 已核实目标后、传输之前调用独立站点评论采集器，保持唯一 BrowserHost 与任务页面的归属。
+
+抖音采集器只读取目标 `.video_<contentId>` 容器里的公开评论 DOM，按当前默认顺序滚动并去重，不使用网络 Probe、不展开回复。返回独立快照与明确的不完整状态。来源记录 v2 不变；媒体验证通过后，评论快照与来源记录使用临时文件再改名提交。后续附件提交失败时清理本次新建文件，不删除既有媒体。
