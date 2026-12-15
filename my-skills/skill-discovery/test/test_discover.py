@@ -84,7 +84,7 @@ class Discovery(unittest.TestCase):
     def test_finder_contract(self):
         item = d.normalized('skillhub',dict(id='@a/x',name='X'), 'now')
         with patch.object(d,'api',side_effect=[
-                dict(namespace=dict(canonicalName='@a/x'),skill=dict(slug='x',stats=dict(downloads=3))),
+                dict(namespace=dict(canonicalName='@a/x'),skill=dict(slug='x',description='test',stats=dict(downloads=3))),
                 dict(total=0,items=[]),dict(total=0,items=[])]):
             d.enrich([item], 20)
         self.assertEqual(item['comments_status'],'empty')
