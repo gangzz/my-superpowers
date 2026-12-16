@@ -1,0 +1,10 @@
+package main
+
+import "testing"
+
+func TestPlan(t *testing.T) {
+	c := creation()
+	if !c.CreateOnly || c.AppID != "" || c.AppPreset.Name != "__NAME__" || *c.Addons.Preset || len(c.Addons.Scopes.User)+len(c.Addons.Scopes.Tenant) != 0 {
+		t.Fatal("unexpected initial scope")
+	}
+}

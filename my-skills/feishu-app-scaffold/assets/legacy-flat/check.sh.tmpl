@@ -1,0 +1,18 @@
+#!/bin/sh
+# Local, offline only. No installation, registration, remote operations or database setup.
+set -eu
+cd "$(dirname "$0")"
+unset SCAFFOLD_DISPOSABLE_PORT SCAFFOLD_TEST_PASSWORD
+export GOPROXY=off GOTOOLCHAIN=local GOFLAGS=-mod=readonly
+python3 deploy/check-templates.py
+sh build-web.sh
+node test-bridge.mjs
+node test-ui.mjs
+go vet ./...
+LAB_CHECK_CLIENT=1 go test -count=1 -v ./...
+go run ./cmd/plan
+mkdir -p build
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags='-s -w' -o build/__SLUG__ .
+(cd build && shasum -a 256 __SLUG__ > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
+
+sh package-local.sh

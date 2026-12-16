@@ -1,0 +1,4 @@
+source=original
+commit=none
+summary=从我的书架验证过的本地扫描书流程提炼；通用路径、同源断点校验、带图导出和人工验收边界；不分发 MinerU 或书籍资源
+targets=codex

@@ -1,0 +1,49 @@
+name: __SLUG__
+x-logging: &logs
+  driver: json-file
+  options: {max-size: "5m", max-file: "2"}
+services:
+  app:
+    image: __SLUG__:local
+    pull_policy: never
+    build: ./image
+    user: "10001:${NGINX_GID:?Verify nginx worker GID first}"
+    extra_hosts:
+      - 'db.__DOMAIN__:host-gateway'
+    networks: [outbound]
+    volumes:
+      - type: bind
+        source: /opt/__SLUG__/private/db-ca.crt
+        target: /run/secrets/db-ca.crt
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: /opt/__SLUG__/run
+        target: /run/__SLUG__
+        read_only: false
+        bind: {create_host_path: false}
+      - type: bind
+        source: /opt/__SLUG__/private/runtime.json
+        target: /run/secrets/runtime.json
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: /opt/__SLUG__/private/runtime_pw
+        target: /run/secrets/runtime_pw
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: /etc/pki/tls/certs/ca-bundle.crt
+        target: /etc/ssl/certs/ca-certificates.crt
+        read_only: true
+        bind: {create_host_path: false}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    mem_limit: 96m
+    cpus: 0.50
+    pids_limit: 64
+    logging: *logs
+networks:
+  outbound: {driver: bridge}

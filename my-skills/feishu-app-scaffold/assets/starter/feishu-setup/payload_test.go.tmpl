@@ -1,0 +1,85 @@
+package main
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/larksuite/oapi-sdk-go/v3/scene/registration"
+)
+
+// Only in-process SDK serialization. No socket, live device code or issued credential.
+type offline struct{}
+
+func (offline) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Host != "sdk.invalid" || req.URL.Path != "/oauth/v1/app/registration" ||
+		req.Method != "POST" || req.FormValue("action") != "begin" {
+		return nil, errors.New("offline stop")
+	}
+	const synthetic = `{"device_code":"simulation","verification_uri_complete":"https://sdk.invalid/preview","expire_in":1}`
+	return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(synthetic))}, nil
+}
+
+func TestOfflineSDKPayload(t *testing.T) {
+	old := http.DefaultClient
+	http.DefaultClient = &http.Client{Transport: offline{}}
+	defer func() { http.DefaultClient = old }()
+	first := creation()
+	for _, tc := range []struct {
+		stage    string
+		opts     *registration.Options
+		expected string
+	}{
+		{"new", &first, `{"preset":false}`},
+	} {
+		t.Run(tc.stage, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			tc.opts.Domain = "https://sdk.invalid"
+			tc.opts.LarkDomain = tc.opts.Domain
+			seen := false
+			tc.opts.OnQRCode = func(q *registration.QRCodeInfo) {
+				cancel()
+				u, e := url.Parse(q.URL)
+				if seen || e != nil || u.Host != "sdk.invalid" {
+					t.Fatal("unexpected registration target")
+				}
+				seen = true
+				u.Host = "accounts.feishu.cn"
+				if !validQR(u.String()) || validQR(u.String()+"&clientID=cli_test") || validQR(u.String()+"&scope=contact") || validQR(u.String()+"&name=other") {
+					t.Fatal("QR validator mismatch")
+				}
+				values := u.Query()
+				if values.Get("name") != "__NAME__" || values.Get("createOnly") != "true" || values.Has("clientID") {
+					t.Fatal("creation target mismatch")
+				}
+				b, e := base64.RawURLEncoding.DecodeString(values.Get("addons"))
+				if e != nil {
+					t.Fatal("bad addons")
+				}
+				z, e := gzip.NewReader(bytes.NewReader(b))
+				if e != nil {
+					t.Fatal(e)
+				}
+				defer z.Close()
+				var got, want any
+				if json.NewDecoder(z).Decode(&got) != nil || json.Unmarshal([]byte(tc.expected), &want) != nil || !reflect.DeepEqual(got, want) {
+					t.Fatal("extra permissions, template or callbacks")
+				}
+			}
+			res, e := registration.RegisterApp(ctx, tc.opts)
+			if !seen || res != nil || e == nil {
+				t.Fatal("expected offline stop before credentials")
+			}
+		})
+	}
+}

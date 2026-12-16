@@ -1,0 +1,3 @@
+# Optional isolated runtime installation; requires user authorization.
+# Models and Pandoc are separate; do not install into system Python.
+mineru==4.2.2

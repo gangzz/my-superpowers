@@ -1,0 +1,111 @@
+// Package auth implements Feishu (China) identity checks.
+// It has no global profile, application-registration fallback or browser storage.
+package auth
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+type App struct {
+	ID     string `json:"app_id"`
+	Secret string `json:"app_secret"`
+}
+type Person struct {
+	App    string `json:"app_id"`
+	Tenant string `json:"tenant_key"`
+	Open   string `json:"open_id"`
+	Name   string `json:"name,omitempty"`
+}
+type Token struct {
+	Code  *int   `json:"code"`
+	Value string `json:"access_token"`
+
+	Seconds int `json:"expires_in"`
+}
+
+var ErrProvider = errors.New("飞书请求未通过，未取得有效结果")
+
+type Client struct {
+	App       App
+	Transport http.RoundTripper
+}
+
+func (c Client) call(ctx context.Context, path, bearer string, form url.Values, out any) error {
+	method, endpoint := "GET", "https://open.feishu.cn/open-apis/"+path
+	var body io.Reader
+	if form != nil {
+		method, endpoint = "POST", "https://accounts.feishu.cn/oauth/v3/token"
+		form.Set("client_id", c.App.ID)
+		form.Set("client_secret", c.App.Secret)
+		body = strings.NewReader(form.Encode())
+	}
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, body)
+	if err != nil {
+		return ErrProvider
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	if form != nil {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	h := http.Client{Timeout: 12 * time.Second, Transport: c.Transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := h.Do(req)
+	if err != nil {
+		return ErrProvider
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	var result struct{ Code *int }
+	if err != nil || json.Unmarshal(raw, &result) != nil || result.Code == nil {
+		return ErrProvider
+	}
+	if *result.Code != 0 {
+		return fmt.Errorf("飞书业务码 %d", *result.Code)
+	}
+	if resp.StatusCode != 200 || json.Unmarshal(raw, out) != nil {
+		return ErrProvider
+	}
+	return nil
+}
+func (c Client) token(ctx context.Context, form url.Values) (Token, error) {
+	var tok Token
+	if c.App.ID == "" || c.App.Secret == "" {
+		return tok, ErrProvider
+	}
+	if err := c.call(ctx, "", "", form, &tok); err != nil {
+		return Token{}, err
+	}
+	if tok.Value == "" || tok.Seconds <= 0 {
+		return Token{}, ErrProvider
+	}
+	return tok, nil
+}
+
+// Identify exchanges only a Feishu in-client code. No browser PKCE verifier.
+func (c Client) Identify(ctx context.Context, code string) (Person, error) {
+	if code == "" {
+		return Person{}, ErrProvider
+	}
+	tok, err := c.token(ctx, url.Values{"grant_type": {"authorization_code"}, "code": {code}})
+	if err != nil {
+		return Person{}, err
+	}
+	var u struct{ Data Person }
+	if err = c.call(ctx, "authen/v1/user_info", tok.Value, nil, &u); err != nil {
+		return Person{}, err
+	}
+	if u.Data.Open == "" || u.Data.Tenant == "" {
+		return Person{}, ErrProvider
+	}
+	u.Data.App = c.App.ID
+	return u.Data, nil
+}

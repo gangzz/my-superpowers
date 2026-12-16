@@ -1,0 +1,208 @@
+package auth
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+// Mount under /auth/ on a dedicated HTTPS hostname. All endpoints use POST.
+// Allowed must re-evaluate current membership. No browser-supplied user IDs.
+type Server struct {
+	OwnerPin       func(Person) (string, error)
+	DB             *sql.DB
+	Client         Client
+	Origin, Tenant string
+	Idle, Max      time.Duration
+	Allowed        func(context.Context, Person) bool
+}
+
+func rnd() string {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+func hash(s string) []byte { h := sha256.Sum256([]byte(s)); return h[:] }
+func cookie(r *http.Request, k string) string {
+	v, e := r.Cookie(k)
+	if e != nil {
+		return ""
+	}
+	return v.Value
+}
+func (s *Server) set(w http.ResponseWriter, k, v string, ttl int) {
+	http.SetCookie(w, &http.Cookie{Name: k, Value: v, Path: "/", HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode, MaxAge: ttl})
+}
+func (s *Server) name() string { return "__Host-fs_" + s.Client.App.ID }
+func (s *Server) valid(ctx context.Context, p Person) bool {
+	return p.App == s.Client.App.ID && p.Tenant == s.Tenant && p.Open != "" && s.Allowed != nil && s.Allowed(ctx, p)
+}
+func (s *Server) revoke(ctx context.Context, id string) error {
+	_, err := s.DB.ExecContext(ctx, "DELETE FROM feishu_auth.session WHERE sid_hash=$1 AND app_id=$2 AND tenant_key=$3", hash(id), s.Client.App.ID, s.Tenant)
+	return err
+}
+
+// Actor must also be used on each protected endpoint under /auth/.
+// Only real user activity should slide expiry, never a background timer.
+func (s *Server) Actor(r *http.Request) (Person, error) {
+	ctx := r.Context()
+	sid := cookie(r, s.name())
+	if sid == "" {
+		return Person{}, http.ErrNoCookie
+	}
+	var p Person
+	err := s.DB.QueryRowContext(ctx, `UPDATE feishu_auth.session SET last_seen=clock_timestamp()
+ WHERE sid_hash=$1 AND app_id=$2 AND tenant_key=$3 AND hard_end>now()
+ AND last_seen>now()-make_interval(secs=>$4) RETURNING app_id,tenant_key,open_id,display_name`,
+		hash(sid), s.Client.App.ID, s.Tenant, s.Idle.Seconds()).Scan(&p.App, &p.Tenant, &p.Open, &p.Name)
+	if err != nil {
+		return Person{}, err
+	}
+	if !s.valid(ctx, p) {
+		_ = s.revoke(ctx, sid)
+		return Person{}, sql.ErrNoRows
+	}
+	return p, nil
+}
+
+// Reveal only an account hint. Full identifiers stay on the server.
+func identity(p Person) map[string]string {
+	hint := strings.TrimPrefix(p.Open, "ou_")
+	if len(hint) > 4 {
+		hint = hint[len(hint)-4:]
+	}
+	return map[string]string{"name": strings.TrimSpace(p.Name), "account_hint": hint}
+}
+
+func (base *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s := *base
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json")
+	deny := func(code int) { w.WriteHeader(code); _, _ = w.Write([]byte(`{"ok":false}`)) }
+	reply := func(x any) { _ = json.NewEncoder(w).Encode(x) }
+	rejectSession := func(err error) {
+		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, http.ErrNoCookie) {
+			deny(http.StatusUnauthorized)
+		} else {
+			deny(http.StatusServiceUnavailable)
+		}
+	}
+	const pending = "@registration-owner"
+	if s.OwnerPin != nil {
+		tenant, err := s.OwnerPin(Person{})
+		if err != nil {
+			deny(503)
+			return
+		}
+		if tenant == "" {
+			tenant = pending
+		}
+		s.Tenant = tenant
+	}
+	origin, e := url.Parse(s.Origin)
+	if e != nil || origin.Scheme != "https" || origin.Host == "" || s.Tenant == "" || s.Client.App.ID == "" || s.Client.App.Secret == "" || s.DB == nil || s.Idle <= 0 || s.Max < s.Idle || s.Allowed == nil {
+		deny(503)
+		return
+	}
+	if r.Method != "POST" || r.Header.Get("Origin") != s.Origin || r.Header.Get("X-Feishu-App") != "1" {
+		deny(403)
+		return
+	}
+	ctx := r.Context()
+	name := s.name()
+	sid := cookie(r, name)
+	switch r.URL.Path {
+	case "/auth/me":
+		p, err := s.Actor(r)
+		if err != nil {
+			rejectSession(err)
+			return
+		}
+		reply(identity(p))
+	case "/auth/logout":
+		if s.revoke(ctx, sid) != nil {
+			deny(503)
+			return
+		}
+		s.set(w, name, "", -1)
+		s.set(w, name+"_attempt", "", -1)
+		reply(map[string]bool{"ok": true})
+	case "/auth/start":
+		if r.URL.RawQuery != "" {
+			deny(403)
+			return
+		}
+		if sid != "" && s.revoke(ctx, sid) != nil {
+			deny(503)
+			return
+		}
+		s.set(w, name, "", -1)
+		state, binding := rnd(), rnd()
+		_, err := s.DB.ExecContext(ctx, `INSERT INTO feishu_auth.attempt VALUES ($1,$2,$3,$4,now()+interval '3 minutes')`, hash(state), hash(binding), s.Client.App.ID, s.Tenant)
+		if err != nil {
+			deny(503)
+			return
+		}
+		s.set(w, name+"_attempt", binding, 180)
+		reply(map[string]any{"appID": s.Client.App.ID, "scopeList": []string{}, "state": state})
+	case "/auth/finish":
+		var req struct {
+			Code  string
+			State string
+		}
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
+		dec.DisallowUnknownFields()
+		if dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF || strings.TrimSpace(req.Code) == "" || req.State == "" {
+			deny(400)
+			return
+		}
+		var consumed int
+		err := s.DB.QueryRowContext(ctx, `DELETE FROM feishu_auth.attempt WHERE state_hash=$1 AND binding_hash=$2 AND app_id=$3 AND tenant_key=$4 AND expires_at>now() RETURNING 1`, hash(req.State), hash(cookie(r, name+"_attempt")), s.Client.App.ID, s.Tenant).Scan(&consumed)
+		if err != nil {
+			rejectSession(err)
+			return
+		}
+		s.set(w, name+"_attempt", "", -1)
+		p, err := s.Client.Identify(ctx, req.Code)
+		if err != nil {
+			deny(502)
+			return
+		}
+		if s.OwnerPin != nil && s.Tenant == pending {
+			if p.App != s.Client.App.ID || p.Open == "" || p.Tenant == "" || !s.Allowed(ctx, p) {
+				deny(403)
+				return
+			}
+			s.Tenant, err = s.OwnerPin(p)
+			if err != nil {
+				deny(503)
+				return
+			}
+		}
+		if !s.valid(ctx, p) {
+			deny(403)
+			return
+		}
+		id := rnd()
+		_, err = s.DB.ExecContext(ctx, `INSERT INTO feishu_auth.session VALUES ($1,$2,$3,$4,$5,now(),now()+make_interval(secs=>$6))`, hash(id), p.App, p.Tenant, p.Open, p.Name, s.Max.Seconds())
+		if err != nil {
+			deny(503)
+			return
+		}
+		s.set(w, name, id, int(s.Max.Seconds()))
+		reply(map[string]bool{"ok": true})
+	default:
+		deny(404)
+	}
+}

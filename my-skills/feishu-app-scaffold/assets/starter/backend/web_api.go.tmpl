@@ -1,0 +1,10 @@
+//go:build !embedweb
+
+package main
+
+import "net/http"
+
+// The API can be built and tested without Node.js or a frontend checkout.
+const hasWeb = false
+
+func webHandler() http.Handler { return http.NotFoundHandler() }

@@ -1,0 +1,30 @@
+// Offline by default. Registration requires an explicit, target-specific action.
+package main
+
+import (
+	"fmt"
+	"github.com/larksuite/oapi-sdk-go/v3/scene/registration"
+	"os"
+)
+
+const appName = "__NAME__"
+
+func creation() registration.Options {
+	minimal := false
+	return registration.Options{CreateOnly: true, AppPreset: &registration.AppPreset{Name: appName, Desc: "仅用于登录并显示当前用户身份"}, Addons: &registration.AppAddons{Preset: &minimal}}
+}
+
+func main() {
+	if len(os.Args) > 1 {
+		if len(os.Args) != 2 || os.Args[1] != "--create-__SLUG__" {
+			os.Exit(2)
+		}
+		if !register() {
+			os.Exit(3)
+		}
+		return
+	}
+	first := creation()
+	fmt.Println("离线草案 · 未发起注册或申请")
+	fmt.Println("第一批", first.AppPreset.Name, "新建独立应用，仅登录，不预选业务权限")
+}

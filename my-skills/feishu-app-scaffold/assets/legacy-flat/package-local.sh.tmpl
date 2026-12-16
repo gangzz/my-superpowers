@@ -1,0 +1,17 @@
+#!/bin/sh
+# Populate only the approved file list, never copy the source tree or private settings.
+set -eu
+cd "$(dirname "$0")"
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+mkdir "$stage/image"
+cp build/__SLUG__ deploy/Dockerfile "$stage/image/"
+cp deploy/compose.yaml deploy/init.sql auth/schema.sql "$stage/"
+(
+  cd "$stage"
+  shasum -a 256 image/__SLUG__ image/Dockerfile compose.yaml init.sql schema.sql > SHA256SUMS
+  shasum -a 256 -c SHA256SUMS
+  NGINX_GID=987 docker compose --env-file /dev/null -p __SLUG__ -f compose.yaml config --quiet
+)
+COPYFILE_DISABLE=1 tar -C "$stage" -czf build/__SLUG__-linux-amd64.tar.gz SHA256SUMS compose.yaml init.sql schema.sql image/__SLUG__ image/Dockerfile
+(cd build && shasum -a 256 __SLUG__-linux-amd64.tar.gz > release.sha256 && shasum -a 256 -c release.sha256)

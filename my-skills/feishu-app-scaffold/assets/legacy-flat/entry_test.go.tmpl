@@ -1,0 +1,48 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"example.org/feishu-app-scaffold/auth"
+	"net/http"
+	"os"
+	"os/exec"
+	"testing"
+	"time"
+)
+
+// The compiled client and the real Go handler talk over a local socket.
+// The Feishu provider and PostgreSQL driver are both synthetic.
+func TestCompiledClient(t *testing.T) {
+	if os.Getenv("LAB_CHECK_CLIENT") != "1" {
+		t.Skip("run sh check.sh to include built UI")
+	}
+	dir, err := os.MkdirTemp("/tmp", "fslab-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	file := dir + "/app.sock"
+	listener, err := listen(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := sql.OpenDB(&mem{map[string][]driver.Value{}, map[string][]driver.Value{}})
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	s := service(settings{App: auth.App{ID: "cli_simulation", Secret: "dummy"}, Tenant: "synthetic", Users: []string{"ou_alpha", "ou_beta", "ou_cross"}}, db)
+	s.Client.Transport = &provider{}
+	srv := &http.Server{Handler: routes(s)}
+	go srv.Serve(listener)
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "node", "test-entry.mjs", file)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		if len(out) > 1200 {
+			out = out[len(out)-1200:]
+		}
+		t.Fatalf("entry test: %v %s", err, out)
+	}
+}

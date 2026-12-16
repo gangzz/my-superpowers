@@ -1,0 +1,112 @@
+set -euo pipefail
+cd /opt/__SLUG__/release
+sha256sum -c SHA256SUMS
+dbexec(){ docker exec -i -u postgres pgdb psql -X -U postgres -d "$1" -v ON_ERROR_STOP=1 -At; }
+test "$(echo "select (not exists (select from pg_database where datname='__DB__')) and (not exists(select from pg_roles where rolname='__DB___runtime'))" | dbexec postgres)" = t
+dbexec postgres <<'SQL'
+CREATE ROLE __DB___runtime NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT CONNECTION LIMIT 4;
+CREATE DATABASE __DB__ WITH OWNER postgres TEMPLATE template0 ALLOW_CONNECTIONS false;
+REVOKE ALL ON DATABASE __DB__ FROM PUBLIC;
+ALTER DATABASE __DB__ ALLOW_CONNECTIONS true;
+SQL
+
+awk '/^\\ir schema.sql$/ {while((getline s < "schema.sql")>0)print s; next} {print}' init.sql | dbexec __DB__
+dbexec __DB__ <<'SQL'
+SELECT current_database(),rolcanlogin,rolconnlimit,rolsuper,rolcreatedb,rolcreaterole FROM pg_roles WHERE rolname='__DB___runtime';
+select table_name from information_schema.tables where table_schema='feishu_auth';
+select count(*) from feishu_auth.session;
+select count(*) from feishu_auth.attempt;
+SQL
+set -euo pipefail
+umask 077
+f=/opt/pgdb/pgdata/pg_hba.conf
+b=/opt/__SLUG__/backup/pg_hba.before
+db(){ docker exec -u postgres pgdb psql -XAt -U postgres -d __DB__ -v ON_ERROR_STOP=1 -c "$1"; }
+test "$(db "show hba_file")" = /var/lib/postgresql/data/pgdata/pg_hba.conf
+test "$(db "select count(*) from pg_authid where rolname='__DB___runtime' and not rolcanlogin and rolpassword is null")" = 1
+test "$(db "select count(*) from pg_hba_file_rules where error is not null or '__DB___runtime'=any(user_name)")" = 0
+test "$(db "select count(*) from pg_file_settings where (error is not null and name <> 'max_connections') or (pg_stat_file(sourcefile)).modification > pg_conf_load_time()")" = 0
+test "$(db "select (pg_stat_file(current_setting('hba_file'))).modification <= pg_conf_load_time()")" = t
+test ! -e "$b"; test -f "$f";test ! -L "$f"
+cp -a "$f" "$b"
+tmp=$(mktemp /opt/pgdb/pgdata/.new-hba-XXXXXX)
+cat > "$tmp" <<'HEADER'
+# __SLUG__: only the dedicated application login, through the VM gateway
+local   all          __DB___runtime                    reject
+local   replication  __DB___runtime                    reject
+hostssl __DB__   __DB___runtime __DBGATEWAY__/32      scram-sha-256
+host    all          __DB___runtime all                reject
+host    replication  __DB___runtime all                reject
+# end __SLUG__
+HEADER
+cat "$b" >> "$tmp"
+chown --reference="$f" "$tmp";chmod --reference="$f" "$tmp"
+cmp -s "$f" "$b";cmp -s <(tail -n +8 "$tmp") "$b"
+t0=$(db 'select pg_conf_load_time()')
+expected=$(sha256sum "$tmp" | cut -d' ' -f1)
+rollback(){
+ trap - ERR
+ if test "$(sha256sum "$f" | cut -d' ' -f1)" = "$expected"; then
+   restore=$(mktemp /opt/pgdb/pgdata/.restore-XXXXXX)
+   cp -a "$b" "$restore"; mv "$restore" "$f"; db "select pg_reload_conf()"
+ fi
+ exit 1
+}
+trap rollback ERR
+mv "$tmp" "$f"
+test "$(db "select count(*) from pg_hba_file_rules where error is not null")" = 0
+test "$(db "select count(*) from pg_hba_file_rules where '__DB___runtime'=any(user_name)")" = 5
+test "$(db 'select pg_reload_conf()')" = t
+sleep 1
+test "$(db 'select pg_conf_load_time()')" != "$t0"
+cmp -s <(tail -n +8 "$f") "$b"
+trap - ERR
+test "$(sha256sum "$f" | cut -d' ' -f1)" = "$expected"
+db "select type,database,address,auth_method from pg_hba_file_rules where '__DB___runtime'=any(user_name)"
+db "SELECT name,setting FROM pg_settings WHERE pending_restart"
+db "select pg_postmaster_start_time()"
+echo 'previous rules byte-identical'
+trap 'db "ALTER ROLE __DB___runtime NOLOGIN" || true' ERR
+set -euo pipefail
+cd /opt/__SLUG__/private
+umask 077
+test ! -e runtime_pw
+python3 -E - <<'PY'
+import os,hashlib,hmac,secrets,base64,subprocess
+def pg(q):
+ p=subprocess.run(['docker','exec','-i','-u','postgres','pgdb','psql','-XAt','-U','postgres','-d','__DB__','-v','ON_ERROR_STOP=1'],input=q.encode(),stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+ if p.returncode: raise RuntimeError("db change failed")
+ return p.stdout.decode().strip()
+if pg("select count(*) from pg_hba_file_rules where '__DB___runtime'=any(user_name) and error is null;")!='5': raise SystemExit("role or HBA changed")
+if pg("select not rolcanlogin and rolpassword is null from pg_authid where rolname='__DB___runtime';")!='t': raise SystemExit("role or HBA changed")
+pw=secrets.token_urlsafe(40)
+salt=secrets.token_bytes(16)
+key=hashlib.pbkdf2_hmac('sha256',pw.encode(),salt,4096)
+def b(x): return base64.b64encode(x).decode()
+def mac(s):return hmac.new(key,s,hashlib.sha256).digest()
+verifier='SCRAM-SHA-256$4096:'+b(salt)+'$'+b(hashlib.sha256(mac(b'Client Key')).digest())+':'+b(mac(b'Server Key'))
+with open('runtime_pw','x') as f:
+ f.write(pw+'\n')
+ os.fchmod(f.fileno(),0o400);os.fchown(f.fileno(),10001,994)
+pg("BEGIN; SET LOCAL log_statement='none'; SET LOCAL log_min_error_statement='panic'; ALTER ROLE __DB___runtime LOGIN PASSWORD '"+verifier+"'; COMMIT;")
+print("role activated; SCRAM verifier only")
+PY
+stat -c '%a %u %g' runtime_pw
+set -euo pipefail
+cd /opt/__SLUG__/private
+python3 - <<'PY'
+import subprocess
+pw=open('runtime_pw').read().strip()
+cmd=['docker','exec','-i','-u','postgres','pgdb','sh','-c','''read -r PGPASSWORD
+export PGPASSWORD
+p=$(psql -XAt -U postgres -d postgres -c 'show ssl_cert_file')
+LC_ALL=C PGCONNECT_TIMEOUT=5 psql -w -XAt -v ON_ERROR_STOP=1 -U __DB___runtime -d "host=db.__DOMAIN__ hostaddr=__BRIDGE__ port=5432 dbname=$1 sslmode=$2 sslrootcert=$(dirname "$p")/ca.crt" -c "SELECT current_database(), current_user, inet_client_addr(),ssl,version FROM pg_stat_ssl WHERE pid=pg_backend_pid();"''','sh']
+for db,mode in [('__DB__','verify-full'),('postgres','verify-full'),('__DB__','disable')]:
+ p=subprocess.run(cmd+[db,mode],input=(pw+'\n').encode(),stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+ if db=="__DB__" and mode=="verify-full":
+  if p.returncode or not p.stdout.startswith(b"__DB__|__DB___runtime|__DBGATEWAY__|t|TLS"): raise SystemExit("TLS or source mismatch")
+ elif not p.returncode or b"pg_hba.conf rejects connection" not in p.stderr: raise SystemExit("isolation not verified")
+ print(db,mode,"expected result")
+PY
+touch /opt/__SLUG__/backup/isolated
+trap - ERR

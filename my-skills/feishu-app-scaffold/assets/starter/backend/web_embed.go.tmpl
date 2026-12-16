@@ -1,0 +1,22 @@
+//go:build embedweb
+
+package main
+
+import (
+	"embed"
+	"io/fs"
+	"net/http"
+)
+
+const hasWeb = true
+
+//go:embed dist/index.html dist/assets/*
+var ui embed.FS
+
+func webHandler() http.Handler {
+	static, err := fs.Sub(ui, "dist")
+	if err != nil {
+		panic(err)
+	}
+	return http.FileServerFS(static)
+}

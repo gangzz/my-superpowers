@@ -1,0 +1,26 @@
+# __NAME__
+
+仓库根目录的 `app.yaml` 保存本应用的部署目标和验收记录，`go.work` 让编辑器同时识别两个独立 Go 模块。新增独立子项目可在同一层建目录。
+
+| 目录 | 用途 | 在仓库根目录运行 |
+| --- | --- | --- |
+| [backend](backend/main.go) | Go 接口、飞书登录和 PostgreSQL 会话 | `GOWORK=off go -C backend mod download`，然后 `GOWORK=off go -C backend test ./...` |
+| [web](web/src/App.vue) | Vue 源码在 `src/`，测试在 `test/` | `npm --prefix web ci --ignore-scripts`，然后 `npm --prefix web test` 或 `npm --prefix web run dev` |
+| [feishu-setup](feishu-setup/main.go) | 首次扫码注册，单独管理 SDK 和二维码依赖 | `GOWORK=off go -C feishu-setup mod download`，然后 `GOWORK=off go -C feishu-setup test ./...` |
+| [deploy](deploy/check.sh) | 联合检查、打包、部署配置和验收 | 三组依赖备好后运行 `sh deploy/check.sh` |
+
+后端单测只需要 Go 1.24+，默认构建仅提供 API，首页返回 404。网页开发使用 Node.js 22.13+ 和 npm。上述单测不会注册飞书应用。
+
+联合检查另需 Python 3.9+、Bash、Docker Compose v2、tar 和 shasum。脚本临时复制 `web/dist/`，用 `embedweb` 编译并联调登录，产出 `deploy/build/__SLUG__-linux-amd64.tar.gz`。只部署一个包含网页的 Go 服务。普通单测跳过独立 PostgreSQL 集成用例，手机登录需在飞书工作台实际验收。
+
+## 已有应用更新
+
+首次验收通过后，使用已安装的 `feishu-app-scaffold`。从仓库根目录运行以下命令可查看计划和在临时副本中检查构建。缺失依赖会从包源下载。请将 SQL 变更与应用代码一起核对，保留原档案和扫码回执。
+
+```sh
+tool="$HOME/.agents/skills/feishu-app-scaffold/scripts/release.py"
+python3 -B "$tool" --project "$PWD"
+python3 -B "$tool" --project "$PWD" --action check
+```
+
+发布、备份与回退由 Skill 按本次授权执行。不要提交运行凭据或自行重发注册请求。

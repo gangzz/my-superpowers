@@ -1,0 +1,237 @@
+#!/usr/bin/env bash
+# Aliyun personal host only. Passed by the local runner. No SSH identity changes.
+set -euo pipefail
+umask 077
+s=__SLUG__
+h=__HOST__
+d=/opt/$s
+cfg=/etc/nginx/conf.d/zz-$s.conf
+inc=/etc/nginx/$s/endpoint.inc
+web=/var/www/$s-acme
+hook=/usr/local/sbin/$s-renewed
+cron=/etc/cron.d/$s
+cb=/usr/local/bin/certbot
+le=/etc/letsencrypt
+acme=https://acme-v02.api.letsencrypt.org/directory
+stage=$1
+hash=$2
+agreement=$3
+test "$(id -u)" = 0
+test "$(uname -m)" = x86_64
+test "$(id -g nginx)" = 994
+test "$(docker inspect -f '{{range .NetworkSettings.Networks}}{{println .Gateway}}{{end}}' pgdb)" = __DBGATEWAY__
+test -r /etc/pki/tls/certs/ca-bundle.crt
+test -x "$cb"
+test "$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}')" = __BRIDGE__
+test "$(docker inspect -f '{{.State.Running}}' pgdb)" = true
+systemctl is-active --quiet nginx
+systemctl is-active --quiet crond
+absent(){ for item in "$@"; do if [[ -e "$item" || -L "$item" ]];then echo "occupied: $item"; exit 1;fi;done; }
+terms(){ curl -fsS --max-time 15 "$acme" | python3 -c 'import json,sys; print(json.load(sys.stdin)["meta"]["termsOfService"])'; }
+account(){
+ local files=("$le/accounts/$1/directory/"*/regr.json)
+ if [[ ${#files[@]} != 1 || ! -s ${files[0]} ]]; then return 1; fi
+ local path
+ path=$(dirname "${files[0]}")
+ test -s "$path/private_key.json" || return 1
+ [[ $(basename "$path") =~ ^[0-9a-f]{32}$ ]] || return 1
+ basename "$path"
+}
+unused(){
+ absent "$d" "$cfg" "/etc/nginx/$s" "$web" "$hook" "$cron" "$le/live/$h" "$le/archive/$h" "$le/renewal/$h.conf"
+ local config
+ config=$(nginx -T 2>/dev/null)
+ [[ "$config" != *"$h"* && "$config" != *"/opt/$s/"* ]]
+ test -z "$(docker ps -aq --filter "label=com.docker.compose.project=$s")"
+ test -z "$(docker image ls -q "$s:local")"
+ test -z "$(docker network ls -q --filter "name=^${s}_outbound$")"
+ test "$(docker exec -u postgres pgdb psql -XAt -U postgres -d postgres -v ON_ERROR_STOP=1 -c "select not exists(select from pg_database where datname='__DB__') and not exists(select from pg_roles where rolname='__DB___runtime')")" = t
+ account acme-v02.api.letsencrypt.org >/dev/null
+ account acme-staging-v02.api.letsencrypt.org >/dev/null
+}
+# Take a fresh snapshot of concrete HTTPS vhosts on this machine, excluding this app.
+site_names(){
+ nginx -T 2>/dev/null | python3 -I -c '
+import re, shlex, sys
+tokens = shlex.shlex(sys.stdin, posix=True, punctuation_chars="{};")
+tokens.whitespace_split = True
+depth, server, fields, sites, blocks = 0, None, [], set(), 0
+for word in tokens:
+    if word.strip("{};"):
+        fields.append(word)
+        continue
+    for mark in word:
+        if mark == "{":
+            depth += 1
+            if fields == ["server"] and server is None:
+                server, tls, reject, names = depth, False, False, []
+                blocks += 1
+        elif mark == "}":
+            if depth == server:
+                if tls and not reject:
+                    for name in names:
+                        name = name.lower().rstrip(".")
+                        if name != sys.argv[1] and re.fullmatch(r"(?:[a-z0-9][a-z0-9-]*\.)+[a-z][a-z0-9-]*", name):
+                            sites.add(name)
+                server = None
+            depth -= 1
+        elif depth == server and fields:
+            if fields[0] == "listen" and len(fields) > 1 and fields[1] in ("443", "*:443", "0.0.0.0:443", "127.0.0.1:443"):
+                tls = tls or "ssl" in fields
+            if fields[0] == "server_name":
+                names.extend(fields[1:])
+            if fields == ["ssl_reject_handshake", "on"]:
+                reject = True
+        fields = []
+        if depth < 0:
+            sys.exit("Nginx configuration parsing failed")
+if depth or fields or not blocks:
+    sys.exit("Incomplete Nginx configuration")
+print("\n".join(sorted(sites)))
+' "$h"
+}
+baseline(){
+ local names old cert code
+ names=$(site_names) || { echo "Cannot enumerate HTTPS sites" >&2; return 1; }
+ [[ -n $names ]] || return 0
+ while IFS= read -r old; do
+   cert=$(timeout 10 openssl s_client -connect 127.0.0.1:443 -servername "$old" -verify_hostname "$old" -verify_return_error </dev/null 2>/dev/null | openssl x509 -noout -serial) &&
+   [[ $cert = serial=?* ]] &&
+   code=$(curl --noproxy '*' --resolve "$old:443:127.0.0.1" -sS --max-time 8 -o /dev/null -w '%{http_code}' "https://$old/") &&
+   [[ $code =~ ^[1-5][0-9][0-9]$ ]] || { echo "HTTPS baseline failed: $old" >&2; return 1; }
+   printf '%s %s %s\n' "$old" "$cert" "$code"
+ done <<<"$names"
+}
+if [[ $stage = inspect ]]; then
+ echo "Current agreement"
+ terms
+ if [[ -e "$d" ]];then
+   for file in backup/isolated backup/tls private/registration.lock private/runtime.json run/app.sock run/tenant.pin;do
+     if test -e "$d/$file";then echo "present $file";fi
+   done
+   echo "Existing target. Check the existing release and registration receipt."
+   exit 0
+ fi
+ unused
+ baseline >/dev/null
+ echo "New target available. Verify DNS separately."
+ exit 0
+fi
+if [[ $stage = verify ]];then
+ cd "$d"
+ test -f backup/isolated
+ printf '%s  backup/payload.tar\n' "$hash" | sha256sum -c -
+ tar -xOf backup/payload.tar control/SHA256SUMS | sha256sum -c - >/dev/null
+ bash "$d/control/verify.bash"
+ exit 0
+fi
+exec 9>/run/lock/feishu-starter.lock
+flock -n 9
+switch_nginx(){
+ local from=$1 to=$2 prior=$d/backup/$stage.before after
+ absent "$prior"
+ if [[ -f $to ]];then cp -a "$to" "$prior";fi
+ install -m 0644 "$from" "$to"
+ if nginx -t && systemctl reload nginx && sleep 1 && after=$(baseline) && [[ $after = "$before" ]];then return 0;fi
+ cmp -s "$from" "$to" || exit 1
+ if [[ -f $prior ]]; then cp -a "$prior" "$to";else unlink "$to";fi
+ if nginx -t && systemctl reload nginx && sleep 1 && after=$(baseline) && [[ $after = "$before" ]]; then
+   echo "Nginx check failed. Previous sites restored." >&2
+ else
+   echo "Nginx check failed. Previous sites not confirmed." >&2
+ fi
+ exit 1
+}
+if [[ $stage = bootstrap ]];then
+ unused
+ nginx -t
+ before=$(baseline)
+ mkdir "$d"
+ chgrp 994 "$d"; chmod 0710 "$d"
+ mkdir "$d/backup" "$d/private" "$d/control" "$d/release"
+ install -d -m 0750 -o 10001 -g 994 "$d/run"
+ nginx -T 2>/dev/null | sha256sum > "$d/backup/nginx.before.sha256"
+ cat > "$d/backup/payload.tar"
+ cd "$d"
+ printf '%s  backup/payload.tar\n' "$hash" | sha256sum -c -
+ tar -xf backup/payload.tar --no-same-owner --no-same-permissions
+ (cd release && sha256sum -c SHA256SUMS)
+ chmod 0755 release
+ install -d -m 0755 "$web" "$web/.well-known" "$web/.well-known/acme-challenge" "/etc/nginx/$s"
+ echo "$s-preflight" > "$web/.well-known/acme-challenge/$s-preflight"
+ chmod 0644 "$web/.well-known/acme-challenge/$s-preflight"
+ switch_nginx control/nginx.bootstrap.example "$cfg"
+ exit 0
+fi
+cd "$d"
+printf '%s  backup/payload.tar\n' "$hash" | sha256sum -c -
+tar -xOf backup/payload.tar control/SHA256SUMS | sha256sum -c - >/dev/null
+(cd release && sha256sum -c SHA256SUMS)
+compose(){ NGINX_GID=994 docker compose --env-file /dev/null -p "$s" -f "$d/release/compose.yaml" "$@"; }
+case "$stage" in
+ cleanup)
+  marker="$web/.well-known/acme-challenge/$s-preflight"
+  test "$(cat "$marker")" = "$s-preflight"
+  unlink "$marker"
+  ;;
+ https)
+  cmp control/nginx.bootstrap.example "$cfg"
+  absent "$le/live/$h" "$le/archive/$h" "$le/renewal/$h.conf" "$hook" "$cron" "$inc"
+  test -z "$(find "$web" -type f -print -quit)"
+  test -z "$(find "$le/renewal-hooks" -type f -executable -print -quit)"
+  test "$(getent ahostsv4 "$h" | awk '{print $1}' | sort -u)" = __VMIP__
+  test "$(terms)" = "$agreement"
+  acct=$(account acme-v02.api.letsencrypt.org)
+  staging=$(account acme-staging-v02.api.letsencrypt.org)
+  before=$(baseline)
+  "$cb" certonly --non-interactive --webroot --preferred-challenges http-01 --no-directory-hooks --agree-tos --server "$acme" --account "$acct" --key-type ecdsa -w "$web" --cert-name "$h" -d "$h"
+  install -m 0644 control/nginx.pending.example "$inc"
+  switch_nginx control/nginx.https.example "$cfg"
+  "$cb" renew --dry-run --non-interactive --cert-name "$h" --account "$staging" --no-directory-hooks --no-random-sleep-on-renew
+  install -m 0750 control/renew-hook.sh.example "$hook"
+  install -m 0644 control/renew.cron.example "$cron"
+  touch backup/tls
+  ;;
+ database)
+  test -f backup/tls
+  cmp control/nginx.pending.example "$inc"
+  absent private/db-ca.crt private/runtime_pw backup/pg_hba.before
+  docker exec -u postgres pgdb sh -ec 'p=$(psql -XAt -U postgres -d postgres -c "show ssl_cert_file"); ca="$(dirname "$p")/ca.crt"; openssl verify -CAfile "$ca" -verify_hostname db.__DOMAIN__ "$p" >/dev/null && openssl x509 -in "$ca" -outform PEM' > private/db-ca.crt
+  chmod 0444 private/db-ca.crt
+  bash control/database.bash
+  ;;
+ registration_check)
+  test -f backup/isolated
+  absent private/runtime.json private/registration.pending private/registration.lock
+  cmp control/nginx.pending.example "$inc"
+  ;;
+ launch)
+  test -f backup/isolated
+  python3 -E - "$4" <<'PY_CHECK'
+import hashlib,json,sys
+with open("private/runtime.json") as f:
+ config=json.load(f)
+if hashlib.sha256(config["app"]["app_id"].encode()).hexdigest()!=sys.argv[1]:
+ raise SystemExit("App fingerprint does not match registration receipt")
+PY_CHECK
+  test "$(stat -c '%a %u %g' private/runtime.json)" = '400 10001 994'
+  test "$(stat -c '%a %u %g' private/runtime_pw)" = '400 10001 994'
+  test -z "$(docker ps -aq --filter "label=com.docker.compose.project=$s")"
+  test -z "$(docker image ls -q "$s:local")"
+  cmp control/nginx.pending.example "$inc"
+  before=$(baseline)
+  docker build --pull=false --network=none -t "$s:local" ./release/image
+  compose up -d --no-build --pull never app
+  for i in {1..20};do [[ -S run/app.sock ]] && break; sleep 1;done
+  test "$(curl --unix-socket run/app.sock --noproxy '*' -sS -o /dev/null -w '%{http_code}' "http://$h/healthz")" = 204
+  switch_nginx control/nginx.location.example "$inc"
+  ;;
+ pause)
+  before=$(baseline)
+  if cmp -s control/nginx.location.example "$inc";then switch_nginx control/nginx.pending.example "$inc";fi
+  cmp control/nginx.pending.example "$inc"
+  compose stop app
+  ;;
+ *) exit 2;;
+esac
+

@@ -1,0 +1,22 @@
+# Phase 2 replaces phase 1, same filename. Only after issuance.
+server {
+    listen 80;
+    server_name __HOST__;
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/__SLUG__-acme;
+        default_type text/plain;
+        try_files $uri =404;
+    }
+    location / { return 308 https://__HOST__$request_uri; }
+}
+server {
+    listen 443 ssl;
+    server_name __HOST__;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_certificate /etc/letsencrypt/live/__HOST__/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/__HOST__/privkey.pem;
+    if ($ssl_server_name != __HOST__) { return 421; }
+    if ($host != __HOST__) { return 421; }
+    location = /healthz { return 404; }
+    include /etc/nginx/__SLUG__/endpoint.inc;
+}

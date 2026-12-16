@@ -1,0 +1,4 @@
+# /etc/cron.d/__SLUG__, owner root:root 0644. Times in server local time.
+SHELL=/bin/sh
+PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+__MINUTE__ 8,20 * * * root /usr/local/bin/certbot renew --cert-name __HOST__ --quiet --deploy-hook /usr/local/sbin/__SLUG__-renewed --no-directory-hooks

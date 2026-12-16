@@ -1,0 +1,94 @@
+<script setup lang="ts">
+import { ref, onMounted, onUnmounted } from 'vue'
+import { Button as VanButton, Loading as VanLoading } from 'vant'
+import { enterFeishu, logout, type Person } from '../feishu'
+
+const user = ref<Person>()
+const status = ref<'loading' | 'signedIn' | 'signedOut' | 'failed' | 'logoutFailed'>('loading')
+const message = ref('')
+let version = 0
+let signedOut = false
+async function update(exit = false) {
+  const current = ++version
+  user.value = undefined
+  signedOut = exit
+  message.value = exit ? '正在退出…' : '正在确认你的飞书身份…'
+  status.value = 'loading'
+  try {
+    const identity = exit ? (await logout(), undefined) : await enterFeishu()
+    if (current !== version) return
+    user.value = identity
+    status.value = exit ? 'signedOut' : 'signedIn'
+  } catch (error) {
+    if (current !== version) return
+    status.value = exit ? 'logoutFailed' : 'failed'
+    message.value = exit ? '服务器尚未确认退出，请重试。' :
+      error instanceof Error ? error.message : '登录未完成，请重试'
+  }
+}
+function hide() {
+  version++
+  user.value = undefined
+  if (!signedOut) { status.value = 'loading'; message.value = '正在确认你的飞书身份…' }
+}
+function show(event: PageTransitionEvent) {
+  if (event.persisted && !signedOut) void update()
+  else if (event.persisted && status.value === 'loading') void update(true)
+}
+onMounted(() => {
+  window.addEventListener('pagehide', hide)
+  window.addEventListener('pageshow', show)
+  void update()
+})
+onUnmounted(() => {
+  window.removeEventListener('pagehide', hide)
+  window.removeEventListener('pageshow', show)
+})
+</script>
+<template>
+  <main>
+    <header>
+      <svg width="30" height="30" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+        <rect width="32" height="32" rx="10" fill="#115445"/>
+        <path d="M16 24V15M8 23H24" stroke="white" stroke-width="2" stroke-linecap="round"/>
+        <path d="M16 18Q7 18 7 10Q16 10 16 18" fill="#bcdf89"/>
+        <path d="M15 16Q15 6 25 6Q25 16 15 16" fill="#fff"/>
+      </svg>
+      __NAME__
+    </header>
+    <section aria-live="polite">
+      <div class="portrait" aria-hidden="true">
+        <van-loading v-if="status === 'loading'" color="#116453" />
+        <template v-else-if="user?.name">{{ Array.from(user.name)[0] }}</template>
+        <svg v-else width="48" height="48" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round">
+          <circle cx="24" cy="16" r="8"/><path d="M9 40c0-16 30-16 30 0"/>
+        </svg>
+      </div>
+      <template v-if="user">
+        <span class="badge">✓ 已通过飞书登录</span>
+        <h1>{{ user.name ? '你好，' + user.name : '你好！' }}</h1>
+        <p>本应用用户 ID 后四位 · {{ user.account_hint }}</p>
+      </template>
+      <template v-else>
+        <h1 lang="en">Hello, who am I?</h1>
+        <p>{{ status === 'signedOut' ? '已退出登录' : message }}</p>
+      </template>
+    </section>
+    <footer>
+      <van-button v-if="user" block round plain color="#115445" @click="update(true)">退出登录</van-button>
+      <van-button v-else-if="status !== 'loading'" block round color="#115445" @click="update(status === 'logoutFailed')">
+        {{ status === 'logoutFailed' ? '重新退出' : status === 'failed' ? '重试登录' : '从飞书登录' }}
+      </van-button>
+    </footer>
+  </main>
+</template>
+<style>
+*{box-sizing:border-box}body{margin:0;background:linear-gradient(#edf6ef,#fff 74%);color:#123e35;font:16px/1.55 system-ui,"PingFang SC",sans-serif}
+main{margin:auto;width:min(100%,440px);min-height:100vh;min-height:100dvh;padding:calc(22px + env(safe-area-inset-top)) 24px calc(26px + env(safe-area-inset-bottom));display:flex;flex-direction:column}
+header{display:flex;align-items:center;gap:9px;font-weight:650}
+section{margin:auto 0;text-align:center;padding:56px 0;overflow-wrap:anywhere}
+.portrait{width:100px;height:100px;border-radius:50%;background:#d8efdc;display:grid;place-items:center;margin:0 auto 30px;color:#115445;font-weight:600;font-size:42px;box-shadow:0 0 0 9px #ffffffac}
+.badge{font-size:14px;color:#146449}
+h1{font-size:clamp(27px,7.6vw,36px);line-height:1.25;letter-spacing:-.025em;margin:10px 0}
+p{margin:0;color:#526863}footer{min-height:48px}footer .van-button{min-height:48px;font-size:16px}
+</style>

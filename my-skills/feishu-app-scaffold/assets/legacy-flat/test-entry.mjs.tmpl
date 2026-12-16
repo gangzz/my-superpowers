@@ -1,0 +1,63 @@
+import {createRequire} from 'node:module'
+import {request} from 'node:http'
+import assert from 'node:assert/strict'
+const {JSDOM,CookieJar}=createRequire(import.meta.url)(process.env.SCAFFOLD_JSDOM||'jsdom')
+const url='https://__HOST__/'
+const jar=new CookieJar()
+const socketPath=process.argv[2]
+function local(path,init={}){
+  assert.match(path,/^\/(auth\/|assets\/|$)/)
+  return new Promise((resolve,reject)=>{
+    const r=request({socketPath,path,method:init.method||'GET',headers:{
+      host:new URL(url).host,origin:new URL(url).origin,cookie:jar.getCookieStringSync(url),...init.headers
+    }},res=>{
+      for(const cookie of res.headers['set-cookie']||[])jar.setCookieSync(cookie,url)
+      let body=''
+      res.setEncoding('utf8')
+      res.on('data',chunk=>body+=chunk)
+      res.on('end',()=>resolve(new Response(body,{status:res.statusCode})))
+    })
+    r.on('error',reject)
+    r.end(init.body)
+  })
+}
+const {window}=new JSDOM(await (await local('/')).text(),{url,cookieJar:jar,pretendToBeVisual:true})
+for (const name of ['window','document','Element','HTMLElement','SVGElement','Node','MutationObserver','navigator','location','history','getComputedStyle','requestAnimationFrame','cancelAnimationFrame']) {
+ Object.defineProperty(globalThis,name,{value:window[name],configurable:true})
+}
+globalThis.fetch=local
+let account='ou_alpha'
+window.h5sdk={ready:fn=>fn()}
+window.tt={requestAccess(opts){
+  assert.deepEqual(opts.scopeList,[])
+  opts.success({state:opts.state,code:account})
+}}
+async function see(text){
+  for(let i=0;i<100;i++){
+    if(document.body.textContent.includes(text))return
+    await new Promise(resolve=>setTimeout(resolve,10))
+  }
+  throw Error('missing '+text+' in '+document.body.textContent)
+}
+try{
+  const modulePath=new URL(document.querySelector('script[type=module]').src).pathname
+  const js=await (await local(modulePath)).text()
+  await import('data:text/javascript;base64,'+Buffer.from(js).toString('base64'))
+  await see('你好，测试成员')
+  await see('lpha')
+  assert.equal(document.cookie,'')
+  assert.ok(jar.getCookieStringSync(url).includes('__Host-fs_'))
+  document.querySelector('button').click()
+  await see('已退出')
+  assert.equal(jar.getCookieStringSync(url),'')
+  account='ou_beta'
+  document.querySelector('button').click()
+  await see('beta')
+  assert.ok(!document.body.textContent.includes('lpha'))
+  account='ou_cross'
+  window.dispatchEvent(new window.PageTransitionEvent('pagehide',{persisted:true}))
+  window.dispatchEvent(new window.PageTransitionEvent('pageshow',{persisted:true}))
+  await see('当前账号无法使用')
+  assert.ok(!document.body.textContent.includes('beta'))
+  assert.equal(jar.getCookieStringSync(url),'')
+}finally{window.close()}

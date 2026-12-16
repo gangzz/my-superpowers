@@ -4,3 +4,8 @@
 node_modules/
 __pycache__/
 *.py[cod]
+local.json
+.env
+.env.*
+!.env.example
+*.sqlite3

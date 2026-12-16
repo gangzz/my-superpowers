@@ -1,0 +1,70 @@
+// Run the compiled Vue page against synthetic replies, without a browser or external resources.
+import { JSDOM } from 'jsdom'
+import { readFileSync } from 'node:fs'
+import { strict as assert } from 'node:assert'
+const html = readFileSync(new URL('../dist/index.html', import.meta.url),'utf8')
+const {window} = new JSDOM(html,{url:'https://__HOST__/',pretendToBeVisual:true})
+for (const name of ['window','document','Element','HTMLElement','SVGElement','Node','MutationObserver','navigator','location','history','getComputedStyle','requestAnimationFrame','cancelAnimationFrame']) {
+ Object.defineProperty(globalThis,name,{value:window[name],configurable:true})
+}
+let mode='ok', starts=0, finishes=0
+window.h5sdk={ready:f=>f()}
+window.tt={requestAccess(options){
+ if(mode==='deny')return options.fail()
+ options.success({code:'synthetic',state:options.state})
+}}
+const who={account_hint:'3a9b',name:'模拟员工'}
+globalThis.fetch=async(path,init)=>{
+ assert.equal(init.method,'POST')
+ assert.equal(init.credentials,'same-origin')
+ assert.ok(path.startsWith('/auth/'))
+ const uri=path.slice('/auth/'.length)
+ if(uri==='start'){
+  starts++
+  return Response.json({appID:'fake',scopeList:[],state:'synthetic'})
+ }
+ if(uri==='finish'){
+  finishes++
+  if(mode==='forbidden')return Response.json({},{status:403})
+  return Response.json({ok:true})
+ }
+ if(uri==='logout')return Response.json({ok:true},{status:mode==='offline'?503:200})
+ assert.equal(uri,'me')
+ if(mode==='cookieLost')return Response.json({},{status:401})
+ return Response.json(mode==='noName'?{account_hint:'0027'}:who)
+}
+const wait=()=>new Promise(resolve=>setTimeout(resolve,40))
+const see=text=>assert.ok(document.body.textContent.includes(text),'Expected '+text+' in '+document.body.textContent)
+async function click(text){
+ const button=Array.from(document.querySelectorAll('button')).find(b=>b.textContent.includes(text))
+ assert.ok(button && !button.disabled,text)
+ button.click()
+ await wait()
+}
+try {
+ const script=document.querySelector('script[type=module]').src
+ await import(new URL(new URL(script).pathname.replace('/','../dist/'),import.meta.url))
+ await wait()
+ see('模拟员工')
+ see('本应用用户 ID 后四位 · 3a9b')
+ assert.equal(document.querySelectorAll('button').length,1)
+ assert.ok(!document.body.textContent.includes('目录'))
+ window.dispatchEvent(new window.PageTransitionEvent('pagehide',{persisted:true}))
+ await wait()
+ assert.ok(!document.body.textContent.includes('模拟员工'))
+ mode='noName'
+ window.dispatchEvent(new window.PageTransitionEvent('pageshow',{persisted:true}))
+ await wait()
+ see('本应用用户 ID 后四位 · 0027')
+ mode='offline';await click('退出登录');see('尚未确认退出')
+ mode='ok';await click('重新退出');see('已退出')
+ mode='deny';await click('从飞书登录');see('未完成登录')
+ assert.equal(finishes,2)
+ mode='forbidden';await click('重试登录');see('当前账号无法使用「__NAME__」')
+ mode='cookieLost';await click('重试登录');see('会话已到期')
+ assert.ok(!document.body.textContent.includes('模拟员工'))
+ delete window.h5sdk
+ await click('重试登录');see('请从飞书工作台打开')
+ assert.equal(starts,5)
+ console.log('Built UI OK: identity, re-entry, missing name, failed logout, retry, denied, cookie lost, missing SDK')
+} finally {window.close()}

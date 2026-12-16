@@ -116,7 +116,7 @@ test('one installed entry and two top-level references with no old installation 
   assert.equal((main.match(/\]\(references\//g) || []).length, 2);
   for (const file of fs.readdirSync(__dirname).filter(name => name.endsWith('.cjs') && !name.includes('test'))) {
     const code = fs.readFileSync(path.join(__dirname, file), 'utf8');
-    assert(!code.includes('/Users/willard/.codex/skills/ima-skill/'));
+    assert(!code.includes('/.codex/skills/ima-skill/'));
   }
   assert.equal(require('../meta.json').version, '0.2.0');
 });

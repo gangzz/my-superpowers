@@ -1,0 +1,11 @@
+# Replaces endpoint.inc only after separate deployment approval and local health check.
+location / {
+    access_log off;
+    client_max_body_size 8k;
+    proxy_set_header Host __HOST__;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header Connection "";
+    proxy_http_version 1.1;
+    proxy_read_timeout 75s;
+    proxy_pass http://unix:/opt/__SLUG__/run/app.sock;
+}

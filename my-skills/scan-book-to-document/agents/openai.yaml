@@ -1,0 +1,6 @@
+interface:
+  display_name: "扫描书转文档"
+  short_description: "用本地 OCR 将扫描 PDF 转为带图 EPUB、Markdown 或 Word"
+  default_prompt: "使用 $scan-book-to-document 将这份本地扫描 PDF 转成带图 EPUB，先抽样核验，再按我授权的范围转换。"
+policy:
+  allow_implicit_invocation: false

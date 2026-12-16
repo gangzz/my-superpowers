@@ -78,3 +78,5 @@ policy:
 - 上游更新使用 `git -C upstream/superpowers pull --ff-only`。
 - 未经用户明确要求，不执行 commit、tag、push、force push 或向外部仓库提交 PR。
 - 报告完成时，说明实际验证结果，不把“文件已修改”表述成“Skill 已发布或已安装”。
+- 公开前将个人姓名、主机、地址、域名等配置保留在仓库外的 ~/.config/my-superpowers/local.json，仓库只保留虚构示例。决定依据写成技术结论，去掉本地任务、对话引用和私有路径。提交使用公开账号和 GitHub noreply 邮箱。
+- 在仓库根目录运行 python3 -B scripts/check-publication.py 检查暂存区。推送前用 python3 -B scripts/check-publication.py --since origin/main 检查所有待发布提交，基线按实际远端分支选择。命中后停下核对，不以追加删除提交掩盖早先泄露。扫描只覆盖已知配置和常见模式，仍须审查实际差异和二进制文件。

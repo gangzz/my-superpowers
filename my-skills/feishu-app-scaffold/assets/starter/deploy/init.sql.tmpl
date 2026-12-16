@@ -1,0 +1,50 @@
+-- Only run in the new database as the existing local administrator.
+-- The dedicated role must be NOLOGIN until transport isolation is verified.
+\set ON_ERROR_STOP on
+BEGIN;
+DO $guard$
+BEGIN
+ IF current_database() <> '__DB__' OR current_user <> 'postgres'
+ OR inet_server_addr() IS NOT NULL
+ OR EXISTS (SELECT FROM pg_namespace WHERE nspname = 'feishu_auth')
+ OR EXISTS (SELECT FROM pg_class WHERE relnamespace = 'public'::regnamespace)
+ OR NOT EXISTS (SELECT FROM pg_roles WHERE rolname='__DB___runtime' AND NOT rolcanlogin
+ AND NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolreplication
+ AND NOT rolbypassrls AND rolconnlimit=4)
+ THEN RAISE EXCEPTION 'Unexpected database or role';
+ END IF;
+END;
+$guard$;
+REVOKE ALL ON DATABASE __DB__ FROM PUBLIC;
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+GRANT CONNECT ON DATABASE __DB__ TO __DB___runtime;
+\ir schema.sql
+GRANT USAGE ON SCHEMA feishu_auth TO __DB___runtime;
+GRANT SELECT,INSERT,DELETE ON feishu_auth.attempt,feishu_auth.session TO __DB___runtime;
+GRANT UPDATE(last_seen) ON feishu_auth.session TO __DB___runtime;
+-- This transaction must not commit with an overprivileged or unusable runtime.
+SET LOCAL ROLE __DB___runtime;
+DO $verify$
+BEGIN
+  IF current_user <> '__DB___runtime'
+    OR NOT has_database_privilege(current_database(), 'CONNECT')
+    OR has_database_privilege(current_database(), 'CREATE,TEMP')
+    OR has_schema_privilege('public','CREATE')
+    OR has_schema_privilege('feishu_auth','CREATE')
+    OR NOT has_schema_privilege('feishu_auth','USAGE')
+    OR has_table_privilege('feishu_auth.attempt','UPDATE,TRUNCATE')
+    OR has_table_privilege('feishu_auth.session','UPDATE,TRUNCATE')
+    OR has_column_privilege('feishu_auth.session','open_id','UPDATE')
+    OR NOT has_column_privilege('feishu_auth.session','last_seen','UPDATE')
+  THEN RAISE EXCEPTION 'Unexpected database grants';
+  END IF;
+END;
+$verify$;
+-- Check real operations as the runtime role without inserting any rows.
+INSERT INTO feishu_auth.attempt SELECT * FROM feishu_auth.attempt WHERE false;
+INSERT INTO feishu_auth.session SELECT * FROM feishu_auth.session WHERE false;
+UPDATE feishu_auth.session SET last_seen = now() WHERE false;
+DELETE FROM feishu_auth.attempt WHERE false;
+DELETE FROM feishu_auth.session WHERE false;
+RESET ROLE;
+COMMIT;

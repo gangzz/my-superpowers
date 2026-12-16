@@ -1,0 +1,27 @@
+#!/bin/sh
+# Read-only. Use from outside the VM after each approved step.
+# Never ignore TLS errors in the certificate/ready checks.
+set -eu
+host=__HOST__
+ip=__VMIP__
+root="https://$host"
+case "${1:-}" in
+  challenge)
+    # A harmless public marker file, not a real ACME token.
+    url="http://$host/.well-known/acme-challenge/__SLUG__-preflight"
+    test "$(curl -fsS --max-time 8 "$url")" = "__SLUG__-preflight"
+    test "$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' "http://$host/")" = 404
+    ;;
+  pending|ready)
+    code=503
+    if test "$1" = ready; then code=200; fi
+    test "$(curl -sS --max-time 8 -o /dev/null -w '%{http_code} %{redirect_url}' "http://$host/")" = "308 $root/"
+    test "$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' "$root/")" = "$code"
+    test "$(curl -sS --max-time 8 --resolve "$host:443:$ip" -o /dev/null -w '%{http_code}' "$root/")" = "$code"
+    test "$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' "$root/healthz")" = 404
+    openssl s_client -connect "$ip:443" -servername "$host" -verify_hostname "$host" -verify_return_error </dev/null 2>/dev/null |
+      openssl x509 -noout -serial -enddate -ext subjectAltName
+    ;;
+  *) echo "usage: sh verify-public.sh challenge|pending|ready" >&2; exit 2;;
+esac
+echo "$1 checks passed"

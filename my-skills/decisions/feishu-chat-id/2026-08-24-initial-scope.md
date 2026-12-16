@@ -44,7 +44,7 @@
 1. 若 Skill 自身可解析到完全相同版本，则直接使用。
 2. 否则安装到系统随机临时目录；npm cache 也指向该目录。
 3. 使用 `--ignore-scripts --no-audit --no-fund`，运行结束删除整个临时目录。
-4. 不引用 `/Volumes/DataExt/projects/overseas/node_modules`，不复制整个 SDK，不修改仓库根 `package.json`。
+4. 不引用其他本地项目的 `node_modules`，不复制整个 SDK，不修改仓库根 `package.json`。
 
 这样符合当前发布/安装机制，也避免把依赖写进开发或发布目录。主要成本是首次或无本地同版本依赖时需要访问 npm，启动会更慢。
 

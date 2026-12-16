@@ -1,0 +1,41 @@
+#!/bin/sh
+# Offline checks and Linux packaging. Does not connect to Feishu or the host.
+set -eu
+cd "$(dirname "$0")/.."
+unset SCAFFOLD_DISPOSABLE_PORT SCAFFOLD_TEST_PASSWORD
+export GOPROXY=off GOTOOLCHAIN=local GOFLAGS=-mod=readonly GOWORK=off
+
+python3 deploy/check-templates.py
+for script in deploy/*.bash; do bash -n "$script"; done
+for script in deploy/*.sh; do sh -n "$script"; done
+
+for dir in backend web deploy web/dist deploy/build; do
+  if [ -L "$dir" ]; then
+    echo "Unexpected symlink in $dir" >&2
+    exit 1
+  fi
+done
+for dir in web/dist deploy/build; do
+  if [ -d "$dir" ] && [ -n "$(find "$dir" -type l -print -quit)" ]; then
+    echo "Unexpected symlink inside $dir" >&2
+    exit 1
+  fi
+done
+
+go -C feishu-setup vet ./...
+go -C feishu-setup test -count=1 ./...
+go -C backend vet ./...
+go -C backend test -count=1 ./...
+npm --prefix web test
+
+# go:embed requires files inside the module. Only remove a directory we created.
+mkdir backend/dist || { echo "backend/dist already exists, check for another build" >&2; exit 1; }
+trap 'rm -rf backend/dist' EXIT
+cp -R web/dist/index.html web/dist/assets backend/dist/
+go -C backend vet -tags embedweb ./...
+LAB_CHECK_CLIENT=1 go -C backend test -tags embedweb -count=1 -v ./...
+mkdir -p deploy/build
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go -C backend build -tags embedweb -trimpath -buildvcs=false \
+  -ldflags='-s -w' -o ../deploy/build/__SLUG__ .
+(cd deploy/build && shasum -a 256 __SLUG__ > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
+sh deploy/package-local.sh

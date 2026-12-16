@@ -1,0 +1,18 @@
+# Phase 1 ONLY. Proposed /etc/nginx/conf.d/zz-__SLUG__.conf.
+# Check name conflicts before use. No application or certificate required.
+server {
+    listen 80;
+    server_name __HOST__;
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/__SLUG__-acme;
+        default_type text/plain;
+        try_files $uri =404;
+    }
+    location / { return 404; }
+}
+server {
+    listen 443 ssl;
+    server_name __HOST__;
+    ssl_reject_handshake on;
+    return 421;
+}

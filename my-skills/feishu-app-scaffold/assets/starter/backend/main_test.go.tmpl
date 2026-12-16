@@ -1,0 +1,372 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"os"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"__SLUG__/backend/auth"
+)
+
+// Test double for the session queries only. Does not validate PostgreSQL syntax.
+type mem struct{ attempts, sessions map[string][]driver.Value }
+
+func (m *mem) Connect(context.Context) (driver.Conn, error) { return m, nil }
+func (m *mem) Driver() driver.Driver                        { return nil }
+func (m *mem) Close() error                                 { return nil }
+func (m *mem) Prepare(string) (driver.Stmt, error)          { return nil, errors.New("unplanned SQL") }
+func (m *mem) Begin() (driver.Tx, error)                    { return nil, errors.New("unplanned transaction") }
+func arg(a []driver.NamedValue, i int) string {
+	if b, ok := a[i].Value.([]byte); ok {
+		return string(b)
+	}
+	return a[i].Value.(string)
+}
+func (m *mem) ExecContext(_ context.Context, q string, a []driver.NamedValue) (driver.Result, error) {
+	switch {
+	case q == readyQuery:
+		return driver.RowsAffected(0), nil
+	case strings.HasPrefix(q, "INSERT INTO feishu_auth.attempt"):
+		m.attempts[arg(a, 0)+arg(a, 1)+arg(a, 2)+arg(a, 3)] = []driver.Value{int64(1)}
+	case strings.HasPrefix(q, "INSERT INTO feishu_auth.session"):
+		m.sessions[arg(a, 0)+arg(a, 1)+arg(a, 2)] = []driver.Value{a[1].Value, a[2].Value, a[3].Value, a[4].Value}
+	case strings.HasPrefix(q, "DELETE FROM feishu_auth.session"):
+		delete(m.sessions, arg(a, 0)+arg(a, 1)+arg(a, 2))
+	default:
+		return nil, errors.New("unplanned mutation")
+	}
+	return driver.RowsAffected(1), nil
+}
+
+type result struct {
+	n    int
+	data []driver.Value
+}
+
+func (r *result) Columns() []string { return make([]string, r.n) }
+func (r *result) Close() error      { return nil }
+func (r *result) Next(v []driver.Value) error {
+	if r.data == nil {
+		return io.EOF
+	}
+	copy(v, r.data)
+	r.data = nil
+	return nil
+}
+func (m *mem) QueryContext(_ context.Context, q string, a []driver.NamedValue) (driver.Rows, error) {
+	key := arg(a, 0) + arg(a, 1) + arg(a, 2)
+	if strings.HasPrefix(q, "UPDATE feishu_auth.session") {
+		return &result{4, m.sessions[key]}, nil
+	}
+	if strings.HasPrefix(q, "DELETE FROM feishu_auth.attempt") {
+		key += arg(a, 3)
+		data := m.attempts[key]
+		delete(m.attempts, key)
+		return &result{1, data}, nil
+	}
+	return nil, errors.New("unplanned read")
+}
+
+type provider struct{}
+
+func (f *provider) RoundTrip(r *http.Request) (*http.Response, error) {
+	var body string
+	switch r.URL.String() {
+	case "https://accounts.feishu.cn/oauth/v3/token":
+		v := r.FormValue("code")
+		if r.Method != "POST" || r.FormValue("grant_type") != "authorization_code" || len(r.Form) != 4 {
+			return nil, auth.ErrProvider
+		}
+		body = fmt.Sprintf(`{"code":0,"access_token":%q,"expires_in":60}`, v)
+	case "https://open.feishu.cn/open-apis/authen/v1/user_info":
+		id := strings.TrimSuffix(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "), "-check")
+		tenant := "synthetic"
+		if id == "ou_cross" {
+			tenant = "outside"
+		}
+		body = fmt.Sprintf(`{"code":0,"data":{"open_id":%q,"name":"测试成员","tenant_key":%q}}`, id, tenant)
+	default:
+		return nil, auth.ErrProvider
+	}
+	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+func TestEntry(t *testing.T) {
+	db := sql.OpenDB(&mem{map[string][]driver.Value{}, map[string][]driver.Value{}})
+	defer db.Close()
+	settings := settings{App: auth.App{ID: "cli_simulation", Secret: "dummy"}, Tenant: "synthetic", Users: []string{"ou_alpha", "ou_beta", "ou_cross"}}
+	s := service(settings, db)
+	fake := &provider{}
+	s.Client.Transport = fake
+
+	h := routes(s)
+	get := func(path string, want int) string {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", origin+path, nil))
+		if w.Code != want {
+			t.Fatalf("GET %s %d", path, w.Code)
+		}
+		return w.Body.String()
+	}
+	if origin != "https://__HOST__" {
+		t.Fatal("unexpected public origin")
+	}
+	for _, tc := range []struct {
+		host, source string
+		want         int
+	}{
+		{"unrelated.invalid", origin, 421},
+		{hostname, "https://unrelated.invalid", 403},
+		{hostname, "http://" + hostname, 403},
+		{hostname, "https://" + hostname + ".invalid", 403},
+	} {
+		req := httptest.NewRequest("POST", origin+"/auth/start", nil)
+		req.Host = tc.host
+		req.Header.Set("Origin", tc.source)
+		req.Header.Set("X-Feishu-App", "1")
+		response := httptest.NewRecorder()
+		h.ServeHTTP(response, req)
+		if response.Code != tc.want || response.Header().Get("Set-Cookie") != "" {
+			t.Fatalf("host isolation: %d", response.Code)
+		}
+	}
+	get("/auth/me", 403)
+	if hasWeb {
+		html := get("/", 200)
+		if !strings.Contains(html, "__NAME__") {
+			t.Fatal("wrong app")
+		}
+		assets := regexp.MustCompile(`(?:src|href)="(/assets/[^"]+)"`).FindAllStringSubmatch(html, -1)
+		if len(assets) < 2 {
+			t.Fatal("missing bundle")
+		}
+		for _, a := range assets {
+			body := get(a[1], 200)
+			if strings.Contains(body, "app_secret") || strings.Contains(body, "db_password") || strings.Contains(body, "cli_simulation") {
+				t.Fatal("private bundle")
+			}
+		}
+	} else {
+		get("/", 404)
+	}
+	get("/healthz", 204)
+	for _, p := range []string{"/__SLUG__/", "/runtime.json", "/grant", "/assets/", "/auth/../runtime.json"} {
+		get(p, 404)
+	}
+	a, _ := cookiejar.New(nil)
+	b, _ := cookiejar.New(nil)
+	post := func(j http.CookieJar, path, body string, status int) map[string]any {
+		t.Helper()
+		r := httptest.NewRequest("POST", origin+"/auth/"+path, strings.NewReader(body))
+		r.Header.Set("Origin", origin)
+		r.Header.Set("X-Feishu-App", "1")
+		if body == "foreign" {
+			r.Header.Set("Origin", "https://example.invalid")
+		}
+		for _, c := range j.Cookies(r.URL) {
+			r.AddCookie(c)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != status {
+			t.Fatalf("%s got %d want %d", path, w.Code, status)
+		}
+		cookies := w.Result().Cookies()
+		for _, c := range cookies {
+			if !c.HttpOnly || !c.Secure || c.Path != "/" || c.Domain != "" || !strings.HasPrefix(c.Name, "__Host-") || c.SameSite != http.SameSiteLaxMode {
+				t.Fatal("cookie")
+			}
+		}
+		j.SetCookies(r.URL, cookies)
+		for _, bad := range []string{"access_token", "private-node", "hidden-title", "dummy"} {
+			if strings.Contains(w.Body.String(), bad) {
+				t.Fatal("leak")
+			}
+		}
+		var out map[string]any
+		if json.Unmarshal(w.Body.Bytes(), &out) != nil {
+			t.Fatal("bad json")
+		}
+		return out
+	}
+	finish := func(j http.CookieJar, code string, status int) string {
+		t.Helper()
+		start := post(j, "start", "", 200)
+		if len(start["scopeList"].([]any)) != 0 {
+			t.Fatal("extra scopes")
+		}
+		body := fmt.Sprintf(`{"state":%q,"code":%q}`, start["state"], code)
+		out := post(j, "finish", body, status)
+		if status == 200 && (out["ok"] != true || len(out) != 1) {
+			t.Fatal("identity shape")
+		}
+		return body
+	}
+	post(a, "start", "foreign", 403)
+	post(a, "start?cap=wiki-nodes", "", 403)
+	post(a, "me", "", 401)
+	post(a, "finish", `{"code":"a","state":"x","open_id":"fake"}`, 400)
+	finish(a, "ou_cross", 403)
+	finish(a, "ou_not_invited", 403)
+	replay := finish(a, "ou_alpha", 200)
+	post(a, "finish", replay, 401)
+	finish(b, "ou_beta", 200)
+	if me := post(a, "me", "", 200); len(me) != 2 || me["name"] != "测试成员" || me["account_hint"] != "lpha" || post(b, "me", "", 200)["account_hint"] != "beta" {
+		t.Fatal("mixed identity")
+	}
+	state := post(a, "start", "", 200)["state"]
+	post(a, "me", "", 401)
+	post(b, "finish", fmt.Sprintf(`{"code":"ou_alpha","state":%q}`, state), 401)
+	// An outage must not masquerade as logout, invalid credentials or a healthy service.
+	down := sql.OpenDB(&mem{})
+	down.Close()
+	s.DB = down
+	get("/healthz", 503)
+	post(b, "me", "", 503)
+	post(b, "logout", "", 503)
+	post(a, "finish", fmt.Sprintf(`{"code":"ou_alpha","state":%q}`, state), 503)
+	s.DB = db
+	get("/healthz", 204)
+	post(b, "me", "", 200)
+	post(b, "logout", "", 200)
+	post(b, "me", "", 401)
+	owner := settings
+	owner.Tenant = ""
+	owner.BindOwner = true
+	owner.Users = []string{"ou_alpha"}
+	single := service(owner, db)
+	single.Client.Transport = fake
+	single.OwnerPin = ownerPin(t.TempDir()+"/tenant.pin", owner)
+	h = routes(single)
+	finish(b, "ou_beta", 403)
+	if tenant, _ := single.OwnerPin(auth.Person{}); tenant != "" {
+		t.Fatal("other user claimed tenant")
+	}
+	finish(a, "ou_alpha", 200)
+	post(a, "me", "", 200)
+	if tenant, _ := single.OwnerPin(auth.Person{}); tenant != "synthetic" {
+		t.Fatal("unbound tenant")
+	}
+	post(a, "logout", "", 200)
+	post(a, "me", "", 401)
+}
+func TestNoDefaults(t *testing.T) {
+	f := t.TempDir() + "/empty"
+	if _, err := readConfig(f); err == nil {
+		t.Fatal("missing config")
+	}
+	if err := os.WriteFile(f, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readConfig(f); err == nil {
+		t.Fatal("empty config")
+	}
+}
+func TestSocketOwnership(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "fslab-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	file := dir + "/app.sock"
+	if err := os.WriteFile(file, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := listen(file); err == nil {
+		t.Fatal("overwrote file")
+	}
+	os.Remove(file)
+	l, err := listen(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if st, err := os.Stat(file); err != nil || st.Mode().Perm() != 0660 {
+		t.Fatal("socket mode")
+	}
+	if _, err := listen(file); err == nil {
+		t.Fatal("overwrote live socket")
+	}
+	srv := &http.Server{Handler: routes(nil)}
+	go srv.Serve(l)
+	defer srv.Close()
+	tr := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", file)
+	}}
+	defer tr.CloseIdleConnections()
+	c := &http.Client{Transport: tr, Timeout: time.Second * 3}
+	resp, err := c.Get("http://" + hostname + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if hasWeb && (resp.StatusCode != 200 || !strings.Contains(string(body), "__NAME__")) {
+		t.Fatal("socket entry")
+	}
+	if !hasWeb && resp.StatusCode != 404 {
+		t.Fatal("unexpected static content in API build")
+	}
+}
+func TestPrivateSettings(t *testing.T) {
+	f := t.TempDir() + "/settings"
+	for _, tc := range []struct {
+		ids, extra string
+		mode       os.FileMode
+		valid      bool
+	}{
+		{"[]", "", 0400, false}, {`["ou_synthetic"]`, "", 0400, true}, {`["ou_synthetic"]`, "", 0644, false}, {`["ou_synthetic"]`, `,"test_space_id":"test"`, 0400, false},
+	} {
+		body := fmt.Sprintf(`{"app":{"app_id":"cli_simulation","app_secret":"dummy"},"tenant_key":"synthetic","pilot_open_ids":%s%s}`, tc.ids, tc.extra)
+		if err := os.WriteFile(f, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(f, tc.mode); err != nil {
+			t.Fatal(err)
+		}
+		_, err := readConfig(f)
+		if (err == nil) != tc.valid {
+			t.Fatal("bad configuration policy")
+		}
+		if err := os.Chmod(f, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+func TestOwnerPin(t *testing.T) {
+	path := t.TempDir() + "/tenant.pin"
+	c := settings{App: auth.App{ID: "cli_test"}, BindOwner: true, Users: []string{"ou_alpha"}}
+	pin := ownerPin(path, c)
+	for _, p := range []auth.Person{{App: "cli_test", Tenant: "tenant", Open: "ou_beta"}, {App: "cli_other", Tenant: "tenant", Open: "ou_alpha"}, {App: "cli_test", Tenant: "", Open: "ou_alpha"}} {
+		if _, err := pin(p); err == nil {
+			t.Fatal("unexpected binding")
+		}
+	}
+	if id, err := pin(auth.Person{}); err != nil || id != "" {
+		t.Fatal("bound before creator")
+	}
+	p := auth.Person{App: "cli_test", Open: "ou_alpha", Tenant: "tenant"}
+	if id, err := pin(p); err != nil || id != "tenant" {
+		t.Fatal("owner binding")
+	}
+	p.Tenant = "other"
+	if id, err := ownerPin(path, c)(p); err != nil || id != "tenant" {
+		t.Fatal("rebind")
+	}
+	c.Users = []string{"ou_beta"}
+	if _, err := ownerPin(path, c)(auth.Person{}); err == nil {
+		t.Fatal("owner mismatch")
+	}
+}

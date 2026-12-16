@@ -1,0 +1,90 @@
+"""Offline consistency checks. No invocation of certbot, nginx or systemctl."""
+from pathlib import Path
+import subprocess
+import re
+from tempfile import TemporaryDirectory
+
+base = Path(__file__).resolve().parent
+host = "__HOST__"
+lineage = "/etc/letsencrypt/live/" + host
+def read(name):
+    return (base / name).read_text()
+
+initial = read("nginx.bootstrap.example")
+tls = read("nginx.https.example")
+pending = read("nginx.pending.example")
+app = read("nginx.location.example")
+for conf in (initial, tls):
+    assert conf.count(f"server_name {host};") == 2
+    assert conf.count("listen 443 ssl;") == conf.count("listen 80;") == 1
+    assert "default_server" not in conf and "ssl_params.conf" not in conf
+    assert "location ^~ /.well-known/acme-challenge/" in conf
+    assert "root /var/www/__SLUG__-acme;" in conf
+    assert conf.count("{")==conf.count("}")
+    assert not any(x in conf for x in ["unrelated.invalid", "proxy_pass", "*.__DOMAIN__"])
+assert "ssl_reject_handshake on;" in initial and "ssl_certificate" not in initial
+assert f"ssl_certificate {lineage}/fullchain.pem;" in tls
+assert f"ssl_certificate_key {lineage}/privkey.pem;" in tls
+assert f"return 308 https://{host}$request_uri;" in tls
+assert "include /etc/nginx/__SLUG__/endpoint.inc;" in tls
+assert "return 503;" in pending and "proxy_pass" not in pending
+assert f"proxy_set_header Host {host};" in app
+assert "proxy_pass http://unix:/opt/__SLUG__/run/app.sock;" in app
+assert f'const hostname = "{host}"' in read("../backend/main.go")
+cron = read("renew.cron.example")
+assert f"renew --cert-name {host} --quiet --deploy-hook /usr/local/sbin/__SLUG__-renewed" in cron
+hook = read("renew-hook.sh.example")
+subprocess.run(["/bin/sh", "-n", str(base / "renew-hook.sh.example")], check=True)
+# Replace both privileged commands with inert stubs. Never execute the original hook.
+assert re.findall("^/.*", hook, re.M)==["/usr/sbin/nginx -t", "/usr/bin/systemctl reload nginx"]
+stub = hook.replace("/usr/sbin/nginx -t", 'echo check; test "$CHECK" = ok').replace("/usr/bin/systemctl reload nginx", "echo reload")
+with TemporaryDirectory() as d:
+    for name, cert, check, expected in [
+        (host, lineage, "ok", "check\nreload\n"),
+        (host, lineage, "bad", "check\n"),
+        ("other", lineage, "ok", ""),
+        (host, "/other", "ok", ""),
+    ]:
+        p = subprocess.run(["/bin/sh"], cwd=d, input=stub, env={"RENEWED_LINEAGE":cert, "RENEWED_DOMAINS":name, "CHECK":check}, capture_output=True, text=True)
+        assert p.stdout == expected and (p.returncode == 0) == ("reload" in expected)
+print("Offline checks OK: host, HTTP-01, TLS paths, pending/app separation, renewal hook simulation")
+subprocess.run(["/bin/sh","-n",str(base / "verify-public.sh")],check=True)
+assert ("host="+host+"\n") in read("verify-public.sh")
+
+import json
+import os
+# Model-only Docker Compose invocation, no Docker Engine or secret files needed.
+config = json.loads(subprocess.check_output(
+    ["docker","compose","--env-file","/dev/null","-f",str(base/"compose.yaml"),"config","--format","json"],
+    env={**os.environ, "NGINX_GID":"987","COMPOSE_PROJECT_NAME":"__SLUG__"}))
+assert config["name"]=="__SLUG__"
+services = config["services"]
+assert set(services)=={"app"}
+for s in services.values():
+    assert not any(s.get(k) for k in ["privileged","ports","expose","pid","external_links","devices"])
+    assert s["pull_policy"]=="never" and s["mem_limit"] and s["cpus"]
+    assert all(v["read_only"] for v in s["volumes"] if v["type"]=="bind" and v["target"]!="/run/__SLUG__")
+web=services["app"]
+assert web["read_only"] and web["user"]=="10001:987" and web["cap_drop"]==["ALL"]
+assert set(web["networks"])=={"outbound"}
+assert all('admin_pw' not in v['source'] and 'pgdata' not in v['source'] for v in web['volumes'])
+assert not config.get('volumes')
+assert web['extra_hosts']==['db.__DOMAIN__=host-gateway']
+assert any(v['target']=='/run/secrets/db-ca.crt' and v['read_only'] for v in web['volumes'])
+assert 'sslmode=verify-full' in read("../backend/main.go")
+sql=read("init.sql")
+assert "GRANT UPDATE(last_seen)" in sql and "NOT rolcanlogin" in sql
+assert "GRANT ALL" not in sql and "CREATE ROLE" not in sql
+assert "ON DATABASE __DB__ FROM PUBLIC;" in sql
+assert "ON DATABASE __DB__," not in sql
+assert "ALTER SYSTEM" not in sql and "pg_read_file" not in sql
+print("Compose OK: one Go container, no volumes, private TLS to existing PostgreSQL")
+for service in services.values():
+    for mount in service["volumes"]:
+        if mount["type"]=="bind":
+            assert not mount["bind"].get("create_host_path",False)
+assert sql.index("DO $guard$") < sql.index("REVOKE")
+assert sql.index("SET LOCAL ROLE __DB___runtime") < sql.index("DO $verify$") < sql.index("RESET ROLE") < sql.index("COMMIT;")
+assert sql.count("WHERE false;") == 5
+assert "location = /healthz { return 404; }" in tls
+print("Static checks OK: no auto-created bind paths, first-boot isolation guard, runtime permission checks")

@@ -1,0 +1,70 @@
+// Vue 3 入口可直接导入。应用先自行加载官方飞书 H5 SDK。
+type Challenge = { appID: string; scopeList: string[]; state: string }
+type Bridge = Window & {
+  h5sdk?: {ready: (fn: () => void) => void}
+  tt?: {requestAccess?: (options: Challenge & {
+    success: (reply: {code: string; state: string}) => void
+    fail: () => void
+  }) => void}
+}
+export class ApiError extends Error {
+  status: number
+  constructor(status:number, message:string) { super(message); this.status=status }
+}
+async function post<T>(path: string, body: object = {}): Promise<T> {
+  const request=new AbortController()
+  const timeout=setTimeout(()=>request.abort(), 65000)
+  let res:Response
+  try {
+    res = await fetch('/auth/' + path, {
+    method: 'POST', credentials: 'same-origin', cache: 'no-store',
+    headers: {'Content-Type': 'application/json', 'X-Feishu-App': '1'},
+    body: JSON.stringify(body), redirect: 'error', signal:request.signal
+    })
+  } catch {
+    throw new Error('网络请求未完成，请检查连接后重试')
+  } finally { clearTimeout(timeout) }
+  if (!res.ok) {
+    const reason: Record<number,string> = {
+      401:'会话已到期，请重新登录', 403:'当前账号无法使用「__NAME__」，请核对飞书账号和应用可用范围',
+      502:'未能向飞书核实本次请求，请稍后重试',503:'服务暂不可用，请稍后重试'
+    }
+    throw new ApiError(res.status, reason[res.status] ?? '请求未完成，请重试')
+  }
+  return res.json() as Promise<T>
+}
+export type Person = { account_hint: string; name?: string }
+let busy = false
+export async function enterFeishu(): Promise<Person> {
+  if (busy) throw new Error('正在确认身份，请等待')
+  busy = true
+  try {
+    const bridge = window as Bridge
+    if (!bridge.h5sdk?.ready) throw new Error('请从飞书工作台打开，或检查飞书组件是否已加载')
+    const ch = await post<Challenge>('start')
+    if (!ch.appID || !ch.state || !Array.isArray(ch.scopeList) || ch.scopeList.length !== 0)
+      throw new Error('登录配置异常，已停止请求')
+    const code = await new Promise<string>((resolve, reject) => {
+      let expired=false
+      const timer = setTimeout(() => {expired=true;reject(new Error('飞书未响应，请重新打开应用'))}, 150000)
+      const fail = () => { clearTimeout(timer); reject(new Error('未完成登录，请在飞书内重试')) }
+      if (!bridge.h5sdk?.ready) return fail()
+      bridge.h5sdk.ready(() => {
+        if (expired) return
+        if (!bridge.tt?.requestAccess) return fail()
+        bridge.tt.requestAccess({appID:ch.appID, state:ch.state, scopeList:[], fail, success(reply) {
+          if (!reply.code || reply.state !== ch.state) return fail()
+          clearTimeout(timer)
+          resolve(reply.code)
+        }})
+      })
+    })
+    await post('finish', {state: ch.state, code})
+    // Confirm the WebView actually retained the server's session cookie.
+    const person = await me()
+    if (!person.account_hint) throw new Error('未能确认身份，请重新登录')
+    return person
+  } finally { busy = false }
+}
+export const me = () => post<Person>('me')
+export const logout = () => post<{ok: boolean}>('logout')

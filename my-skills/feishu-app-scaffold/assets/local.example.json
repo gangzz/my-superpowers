@@ -1,0 +1,14 @@
+{
+  "display_name": "",
+  "feishu": {
+    "provider": "示例云主机",
+    "host": "vm.example.org",
+    "ipv4": "192.0.2.42",
+    "domain": "apps.example.org",
+    "project_parent": "~/projects",
+    "bridge_gateway": "10.20.0.1",
+    "database_gateway": "10.30.0.1",
+    "reserved_names": [],
+    "reserved_slugs": []
+  }
+}

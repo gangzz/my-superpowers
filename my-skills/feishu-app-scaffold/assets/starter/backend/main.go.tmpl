@@ -1,0 +1,252 @@
+// The only deployable program. No registration, migration, or grant routes.
+package main
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path"
+	"regexp"
+	"strings"
+	"syscall"
+	"time"
+
+	"__SLUG__/backend/auth"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
+)
+
+const hostname = "__HOST__"
+const origin = "https://" + hostname
+
+type settings struct {
+	App       auth.App `json:"app"`
+	Tenant    string   `json:"tenant_key"`
+	Users     []string `json:"pilot_open_ids"`
+	Password  string   `json:"-"`
+	BindOwner bool     `json:"bind_registration_owner"`
+}
+
+var invalid = errors.New("missing or invalid private settings")
+
+func readConfig(path string) (settings, error) {
+	var c settings
+	st, err := os.Lstat(path)
+	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0077 != 0 || st.Size() > 16384 {
+		return c, invalid
+	}
+	b, err := os.ReadFile(path)
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err != nil || dec.Decode(&c) != nil || dec.Decode(new(any)) != io.EOF {
+		return settings{}, invalid
+	}
+	valid := regexp.MustCompile(`^[A-Za-z0-9_-]{4,100}$`)
+	if !valid.MatchString(c.App.ID) || !strings.HasPrefix(c.App.ID, "cli_") || (!c.BindOwner && !valid.MatchString(c.Tenant)) || (c.BindOwner && (c.Tenant != "" || len(c.Users) != 1)) || strings.TrimSpace(c.App.Secret) == "" || len(c.Users) == 0 {
+		return settings{}, invalid
+	}
+	for _, id := range c.Users {
+		if !valid.MatchString(id) || !strings.HasPrefix(id, "ou_") {
+			return settings{}, invalid
+		}
+	}
+	return c, nil
+}
+func service(c settings, db *sql.DB) *auth.Server {
+	client := auth.Client{App: c.App}
+	users := map[string]bool{}
+	for _, id := range c.Users {
+		users[id] = true
+	}
+	s := &auth.Server{DB: db, Client: client, Tenant: c.Tenant, Origin: origin, Idle: 24 * time.Hour, Max: 7 * 24 * time.Hour,
+		Allowed: func(_ context.Context, p auth.Person) bool { return users[p.Open] }}
+	if c.BindOwner {
+		s.OwnerPin = ownerPin("/run/__SLUG__/tenant.pin", c)
+	}
+	return s
+}
+
+// Test the actual session schema without reading any login records.
+const readyQuery = "SELECT a.state_hash,s.display_name FROM feishu_auth.attempt a,feishu_auth.session s LIMIT 0"
+
+func ready(ctx context.Context, db *sql.DB) bool {
+	if db == nil {
+		return false
+	}
+	_, err := db.ExecContext(ctx, readyQuery)
+	return err == nil
+}
+func routes(s *auth.Server) http.Handler {
+	files := webHandler()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Host != hostname {
+			w.WriteHeader(http.StatusMisdirectedRequest)
+			return
+		}
+		route := r.URL.Path
+		if path.Clean(route) != route {
+			http.NotFound(w, r)
+			return
+		}
+		if strings.HasPrefix(route, "/auth/") {
+			s.ServeHTTP(w, r)
+			return
+		}
+		if r.Method != "GET" && r.Method != "HEAD" {
+			w.WriteHeader(405)
+			return
+		}
+		if route == "/healthz" {
+			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+			defer cancel()
+			if s == nil || !ready(ctx, s.DB) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(204)
+			return
+		}
+		if route != "/" && !(strings.HasPrefix(route, "/assets/") && !strings.ContainsAny(strings.TrimPrefix(route, "/assets/"), "/\\") && (strings.HasSuffix(route, ".js") || strings.HasSuffix(route, ".css"))) {
+			http.NotFound(w, r)
+			return
+		}
+		files.ServeHTTP(w, r)
+	})
+}
+func runtimePassword(file string) (string, error) {
+	st, err := os.Lstat(file)
+	if err != nil || !st.Mode().IsRegular() || st.Size() > 129 || st.Mode().Perm()&0337 != 0 {
+		return "", invalid
+	}
+	b, err := os.ReadFile(file)
+	pw := strings.TrimSuffix(string(b), "\n")
+	if err != nil || !regexp.MustCompile(`^[A-Za-z0-9_-]{32,128}$`).MatchString(pw) {
+		return "", invalid
+	}
+	return pw, nil
+}
+func database(c settings) (*sql.DB, error) {
+	cfg, e := pgx.ParseConfig("host=db.__DOMAIN__ port=5432 user=__DB___runtime dbname=__DB__ sslmode=verify-full sslrootcert=/run/secrets/db-ca.crt connect_timeout=4")
+	if e != nil || c.Password == "" || cfg.TLSConfig == nil || cfg.TLSConfig.InsecureSkipVerify || cfg.TLSConfig.ServerName != "db.__DOMAIN__" {
+		return nil, invalid
+	}
+	cfg.Password = c.Password
+	cfg.Fallbacks = nil
+	// Only the VM's Docker gateway is valid, never a public DNS fallback.
+	cfg.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if network != "tcp" || addr != "__BRIDGE__:5432" {
+			return nil, invalid
+		}
+		return (&net.Dialer{Timeout: 4 * time.Second}).DialContext(ctx, network, addr)
+	}
+	db := stdlib.OpenDB(*cfg)
+	db.SetMaxOpenConns(4)
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxLifetime(time.Hour)
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	if !ready(ctx, db) {
+		db.Close()
+		return nil, errors.New("database preflight failed")
+	}
+	return db, nil
+}
+
+// A single instance owns the socket inside a dedicated, non-writable-by-nginx directory.
+func listen(file string) (net.Listener, error) {
+	if info, err := os.Lstat(file); err == nil {
+		if info.Mode()&os.ModeSocket == 0 {
+			return nil, invalid
+		}
+		conn, err := net.DialTimeout("unix", file, time.Second)
+		if err == nil {
+			conn.Close()
+			return nil, errors.New("already serving")
+		}
+		if !errors.Is(err, syscall.ECONNREFUSED) {
+			return nil, err
+		}
+		if err := os.Remove(file); err != nil {
+			return nil, err
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	l, err := net.Listen("unix", file)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(file, 0660); err != nil {
+		l.Close()
+		return nil, err
+	}
+	return l, nil
+}
+func run() error {
+	c, e := readConfig("/run/secrets/runtime.json")
+	if e != nil {
+		return e
+	}
+	c.Password, e = runtimePassword("/run/secrets/runtime_pw")
+	if e != nil {
+		return e
+	}
+	db, e := database(c)
+	if e != nil {
+		return e
+	}
+	defer db.Close()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	listener, e := listen("/run/__SLUG__/app.sock")
+	if e != nil {
+		return e
+	}
+	defer listener.Close()
+	srv := &http.Server{Handler: routes(service(c, db)), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 70 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384}
+	go func() {
+		tick := time.NewTicker(time.Hour)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				for _, stmt := range []string{"DELETE FROM feishu_auth.attempt WHERE expires_at<now()", "DELETE FROM feishu_auth.session WHERE hard_end<now() OR last_seen < now()-interval '24 hours'"} {
+					timeout, cancel := context.WithTimeout(ctx, 5*time.Second)
+					_, err := db.ExecContext(timeout, stmt)
+					cancel()
+					if err != nil {
+						log.Print("expired session cleanup failed")
+					}
+				}
+			}
+		}
+	}()
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(listener) }()
+	select {
+	case <-ctx.Done():
+		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		return srv.Shutdown(shutdown)
+	case <-done:
+		return errors.New("local socket server stopped")
+	}
+}
+func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}

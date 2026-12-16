@@ -1,0 +1,29 @@
+// Synthetic contract check, no browser or external request.
+import {readFileSync} from 'node:fs'
+import {stripTypeScriptTypes} from 'node:module'
+import assert from 'node:assert/strict'
+const js = stripTypeScriptTypes(readFileSync(new URL('feishu.ts',import.meta.url),'utf8'))
+const app = await import('data:text/javascript;base64,'+Buffer.from(js).toString('base64'))
+let mode='ok', completed=0, requests=0
+globalThis.window={h5sdk:{ready:fn=>fn()},tt:{requestAccess(opts){
+  assert.equal(opts.appID,'cli_synthetic')
+  assert.deepEqual(opts.scopeList,[])
+  if(mode==='denied')return opts.fail()
+  opts.success({code:'test',state:mode==='bad-state'?'different':opts.state})
+}}}
+globalThis.fetch=async(path,options)=>{
+  requests++
+  assert.equal(options.headers['X-Feishu-App'],'1')
+  if(path==='/auth/finish'){
+    completed++
+    assert.deepEqual(JSON.parse(options.body),{code:'test',state:'fake-state'})
+    return Response.json({ok:true})
+  }
+  if(path==='/auth/me')return Response.json({account_hint:'demo'})
+  assert.equal(path,'/auth/start')
+  return Response.json({appID:'cli_synthetic',scopeList:mode==='extra'?['unexpected']:[],state:'fake-state'})
+}
+assert.equal((await app.enterFeishu()).account_hint,'demo')
+for(mode of ['bad-state','denied','extra']) await assert.rejects(app.enterFeishu)
+assert.equal(completed,1);assert.equal(requests,6)
+console.log('Bridge OK: empty scope, cookie confirmation, refused, bad state, unexpected permission blocked')

@@ -1,0 +1,122 @@
+package main
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/larksuite/oapi-sdk-go/v3/scene/registration"
+	qr "github.com/skip2/go-qrcode"
+)
+
+func send(cmd string, data []byte) bool {
+	c := exec.Command("ssh", "-T", "-o", "BatchMode=yes", "-o", "ForwardAgent=no", "-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no", "-o", "ClearAllForwardings=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none", "root@__VMHOST__", cmd)
+	c.Stdin = bytes.NewReader(data)
+	return c.Run() == nil
+}
+
+func validQR(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Fragment != "" || (u.Host != "accounts.feishu.cn" && u.Host != "open.feishu.cn") {
+		return false
+	}
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil || q.Get("name") != appName || q.Get("createOnly") != "true" || q.Get("desc") != creation().AppPreset.Desc {
+		return false
+	}
+	for k, v := range q {
+		if len(v) != 1 {
+			return false
+		}
+		switch strings.ToLower(k) {
+		case "clientid", "client_id", "appid", "app_id", "scope", "scopes", "redirect_uri", "callback", "events", "preset":
+			return false
+		}
+	}
+	b, err := base64.RawURLEncoding.DecodeString(q.Get("addons"))
+	if err != nil {
+		return false
+	}
+	z, err := gzip.NewReader(bytes.NewReader(b))
+	if err != nil {
+		return false
+	}
+	defer z.Close()
+	payload, err := io.ReadAll(io.LimitReader(z, 128))
+	return err == nil && string(payload) == "{\"preset\":false}"
+}
+
+func receipt(r *registration.RegisterAppResult) ([]byte, error) {
+	if r == nil || r.UserInfo == nil || r.UserInfo.TenantBrand != "feishu" || !regexp.MustCompile("^cli_[A-Za-z0-9_-]{1,96}$").MatchString(r.ClientID) || !regexp.MustCompile("^ou_[A-Za-z0-9_-]{1,97}$").MatchString(r.UserInfo.OpenID) || strings.TrimSpace(r.ClientSecret) == "" {
+		return nil, fmt.Errorf("invalid receipt")
+	}
+	return json.Marshal(map[string]any{"app": map[string]string{"app_id": r.ClientID, "app_secret": r.ClientSecret}, "bind_registration_owner": true, "tenant_key": "", "pilot_open_ids": []string{r.UserInfo.OpenID}})
+}
+
+func register() bool {
+	const check = "set -eu; umask 077; cd /opt/__SLUG__/private; test -f runtime_pw; test ! -e runtime.json; test ! -e registration.pending; "
+	// Atomic reservation survives exits and ambiguous poll failures. Never retry creation automatically.
+	if !send(check+"test -f ../backup/isolated; mkdir registration.lock", nil) {
+		fmt.Println("Not ready or previously attempted. Inspect this app before proceeding.")
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 11*time.Minute)
+	defer cancel()
+	http.DefaultClient = &http.Client{Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	opt := creation()
+	opt.Domain = "https://accounts.feishu.cn"
+	opt.LarkDomain = opt.Domain
+	dir, err := os.MkdirTemp("", "__SLUG__-register-")
+	if err != nil {
+		return false
+	}
+	defer os.RemoveAll(dir)
+	displayed := false
+	opt.OnQRCode = func(info *registration.QRCodeInfo) {
+		if displayed || !validQR(info.URL) || info.ExpireIn <= 0 {
+			cancel()
+			return
+		}
+		png, e := qr.Encode(info.URL, qr.Medium, 640)
+		name := dir + "/scan.png"
+		if e != nil || os.WriteFile(name, png, 0600) != nil {
+			cancel()
+			return
+		}
+		displayed = true
+		fmt.Println("QR ready", name, "expires", time.Now().Add(time.Duration(info.ExpireIn)*time.Second).Format(time.RFC3339))
+	}
+	opt.OnStatusChange = func(s *registration.StatusChangeInfo) {
+		if s.Status == registration.StatusDomainSwitched {
+			cancel()
+		}
+	}
+	result, err := registration.RegisterApp(ctx, &opt)
+	if err != nil || !displayed || ctx.Err() != nil {
+		fmt.Println("未收到确定的创建回执，请核实本次创建结果，不要重新扫码。")
+		return false
+	}
+	b, err := receipt(result)
+	if err != nil {
+		fmt.Println("飞书创建回执无效，已暂停。")
+		return false
+	}
+	if !send(check+"test -d registration.lock; set -C; cat >registration.pending; test $(wc -c <registration.pending) -eq "+fmt.Sprint(len(b))+"; chmod 0400 registration.pending; chown 10001:994 registration.pending; ln registration.pending runtime.json; unlink registration.pending", b) {
+		fmt.Println("Verify receipt on VM. Do not rescan.")
+		return false
+	}
+	fmt.Printf("APP_FINGERPRINT=%x\n", sha256.Sum256([]byte(result.ClientID)))
+	return true
+}

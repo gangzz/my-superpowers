@@ -1,0 +1,22 @@
+#!/bin/sh
+# Offline build. Only use pre-existing packages. Do not create a node_modules link in the repo.
+set -eu
+cd "$(dirname "$0")"
+deps=${SCAFFOLD_MODULES:-"$PWD/node_modules"}
+test -x "$deps/.bin/vue-tsc" && test -x "$deps/.bin/vite" || { echo "Missing previously installed build dependencies"; exit 1; }
+temp=$(mktemp -d)
+trap 'rm -f "$temp/node_modules"; rm -rf "$temp"' EXIT
+cp -R web feishu.ts index.html vite.config.mjs package.json tsconfig.json "$temp"
+ln -s "$deps" "$temp/node_modules"
+(
+ cd "$temp"
+ node -e 'const p=require("./package.json"); for(const [k,v] of Object.entries({...p.dependencies,...p.devDependencies})) if(require("./node_modules/"+k+"/package.json").version!==v)throw Error("package version mismatch: "+k)'
+ ./node_modules/.bin/vue-tsc --noEmit
+ ./node_modules/.bin/vite build --configLoader native
+)
+test ! -L dist
+if [ -d dist ]; then
+  test -f dist/index.html || { echo "unexpected dist directory"; exit 1; }
+  mv dist "$temp/previous-dist"
+fi
+mv "$temp/dist" dist

@@ -1,0 +1,62 @@
+package main
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"regexp"
+
+	"example.org/feishu-app-scaffold/auth"
+)
+
+// Binding is available only for the app-scoped creator from the SDK receipt.
+// A browser cannot nominate the creator, organization or app. No public discovery.
+func ownerPin(file string, c settings) func(auth.Person) (string, error) {
+	valid := regexp.MustCompile(`^[a-zA-Z0-9_-]{4,100}$`)
+	return func(p auth.Person) (string, error) {
+		if !c.BindOwner || c.Tenant != "" || len(c.Users) != 1 || !valid.MatchString(c.App.ID) || !valid.MatchString(c.Users[0]) {
+			return "", invalid
+		}
+		read := func() (string, error) {
+			st, e := os.Lstat(file)
+			if e != nil {
+				return "", e
+			}
+			if !st.Mode().IsRegular() || st.Mode().Perm() != 0600 || st.Size() > 400 {
+				return "", invalid
+			}
+			data, e := os.ReadFile(file)
+			prefix := c.App.ID + "\n" + c.Users[0] + "\n"
+			if e != nil || len(data) <= len(prefix) || string(data[:len(prefix)]) != prefix || !valid.Match(data[len(prefix):]) {
+				return "", invalid
+			}
+			return string(data[len(prefix):]), nil
+		}
+		tenant, e := read()
+		if !errors.Is(e, os.ErrNotExist) {
+			return tenant, e
+		}
+		if p == (auth.Person{}) {
+			return "", nil
+		}
+		if p.App != c.App.ID || p.Open != c.Users[0] || !valid.MatchString(p.Tenant) {
+			return "", invalid
+		}
+		tmp, e := os.CreateTemp(filepath.Dir(file), ".binding-")
+		if e != nil {
+			return "", e
+		}
+		defer os.Remove(tmp.Name())
+		_, e = tmp.WriteString(p.App + "\n" + p.Open + "\n" + p.Tenant)
+		if e == nil {
+			e = tmp.Sync()
+		}
+		if closeErr := tmp.Close(); e != nil || closeErr != nil {
+			return "", invalid
+		}
+		if e = os.Link(tmp.Name(), file); e != nil && !errors.Is(e, os.ErrExist) {
+			return "", e
+		}
+		return read()
+	}
+}
