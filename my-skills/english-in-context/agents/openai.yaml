@@ -1,6 +1,6 @@
 interface:
   display_name: "聊着学英语"
-  short_description: "英语或中英混说时自动启用，中文简答，按需听发音和记词复习"
+  short_description: "英语或中英混说时自动启用，中文简答，按需听发音，明确说记词时收录到拾词"
   default_prompt: "用 $english-in-context 帮我用英语说出刚才卡住的那句话。"
 
 policy:

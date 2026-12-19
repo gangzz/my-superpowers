@@ -5,6 +5,8 @@ from zoneinfo import ZoneInfo
 from pathlib import Path
 import argparse, collections, hashlib, json, os, re, sqlite3, subprocess, sys
 
+from capture import PRIVATE, bridge_path, deliver, prepare_item, submit_item
+
 TZ = ZoneInfo("Asia/Shanghai")
 ROOT = Path(os.getenv("CODEX_HOME") or Path.home()/".codex")
 WORDS = Path.home()/".local/share/english-in-context/words.sqlite3"
@@ -13,7 +15,6 @@ EXCLUDE = ("<environment_context>", "# AGENTS.md instructions", "<codex_internal
            "<turn_aborted>", "<codex_delegation>", "<subagent_notification>",
            "<permissions instructions>", "<user_instructions>", "<skill>", "<automation",
            "Automation ID:", "Automation memory:", "<collaboration_mode>")
-PRIVATE = re.compile(r"(?i)https?://|www\.|@|(?:cli|ou|oc|sk)_[\w-]+|bearer\s|[0-9]{6}|[a-z0-9_-]{28,}|(?:secret|token|password|密钥|密码)\s*[:=：]|[/\\](?:Users|home|Volumes|private|tmp)[/\\]")
 REFUSE = re.compile(r"别记|不记录|不要记|不收录|不要收录|不要上传|不上传|别上传|不要同步|别同步|别收录|只谈工作|暂停辅导|不要保存|do(?:n't| not) (?:save|record|upload|sync|add)|off the record", re.I)
 
 def ro(path):
@@ -110,51 +111,23 @@ def scan(day, sender, root=ROOT):
                rollout_files=files,unreadable=failures)
     return ordered,stats
 
-def local_word(word):
-    if not WORDS.exists():return None
-    db=ro(WORDS)
-    row=db.execute("SELECT state FROM words WHERE word=? COLLATE NOCASE",(word,)).fetchone()
-    db.close()
-    return row
-
 def prepare(x, evidence):
-    if not isinstance(x,dict) or set(x)-{"ref","content","meaning","type","example","target","translation","phonetic"}:
+    if not isinstance(x, dict):
         raise ValueError("只接受规定的学习字段")
-    if not all(isinstance(v,str) for v in x.values()):raise ValueError("字段必须为文本")
-    x={k:" ".join(v.split()) for k,v in x.items()}
-    ref=x.get('ref','')
-    if ref not in evidence or REFUSE.search(evidence[ref][2]):raise ValueError("缺少本人有效来源或本人已拒绝")
-    word=x.get('content','')
-    meaning=x.get('meaning','')
-    example=x.get('example','')
-    target=x.get('target',word)
-    trans=x.get('translation','')
-    ipa=x.get('phonetic','')
-    if not (re.fullmatch(r"[A-Za-z][A-Za-z .,'?!’–\-]{0,89}",word) and 1<=len(meaning)<=80 and
-            re.fullmatch(r"[A-Za-z][a-zA-Z .,'’?!;:\-]{2,179}",example) and target and target in example and
-            len(trans)<=120 and len(ipa)<=100 and x.get('type') in ('word','phrase','sentence')):
-        raise ValueError("请核对英文表达、释义、例句、词形和类型")
-    if any(PRIVATE.search(v) or re.search(r"[`<>{}\\]|\n",v) for k,v in x.items() if k!="ref"):
-        raise ValueError("含有私密或非学习内容")
-    if len(example)>20 and example.casefold() in evidence[ref][2].casefold():
+    ref = x.get("ref")
+    if not isinstance(ref, str) or ref not in evidence or REFUSE.search(evidence[ref][2]):
+        raise ValueError("缺少本人有效来源或本人已拒绝")
+    obj = prepare_item({k: v for k, v in x.items() if k != "ref"}, require_example=True)
+    example = obj["contexts"][0]["content"]
+    if len(example) > 20 and example.casefold() in evidence[ref][2].casefold():
         raise ValueError("请另写脱敏例句，不传原话")
-    if not re.search(r"[一-龥]", meaning) or target not in example or not re.search(r"[a-zA-Z]",target):
-        raise ValueError("需要中文释义和准确的目标词形")
-    return dict(content=word,meaning=meaning,type=x['type'],phonetic=ipa,
-                contexts=[dict(content=example,target_text=target,translation=trans,source='example')])
-
-def deliver(obj,bridge,mode):
-    proc=subprocess.run([sys.executable,"-B",str(bridge),"--json","--"+mode],
-                        input=json.dumps(obj,ensure_ascii=False),text=True,capture_output=True,timeout=35)
-    if proc.returncode!=0:raise ValueError("收录接口未确认，请检查绑定、网络和权限，原样重试")
-    if ('未写入' if mode=='check' else '拾词已收录') not in proc.stdout:
-        raise ValueError("无法确定收录结果")
+    return obj
 
 def submit(rows, evidence, bridge, ledger, send=False, deliver_fn=deliver):
     if not isinstance(rows,list):raise ValueError("请传入数组")
     batch=[(x,prepare(x,evidence)) for x in rows]
     if len(batch)>60:raise ValueError("一次最多处理 60 条，分批核对")
-    if not bridge.is_file():raise ValueError("收录工具不可用")
+    bridge = bridge_path(bridge)
     if send and (ledger.is_symlink() or ledger.suffix!=".sqlite3" or ledger.resolve()==WORDS.resolve()):
         raise ValueError("请选择独立的本机摘要回执库")
     counts=collections.Counter()
@@ -162,17 +135,12 @@ def submit(rows, evidence, bridge, ledger, send=False, deliver_fn=deliver):
         db.execute("CREATE TABLE IF NOT EXISTS receipts(k TEXT PRIMARY KEY,done INTEGER NOT NULL)")
         for x,obj in batch:
             key=digest(x['ref'],obj['content'].casefold(),obj['meaning'])
-            existing=local_word(obj['content'])
-            if existing and existing[0]=='known':
-                counts['known']+=1
-                continue
             db.execute("BEGIN IMMEDIATE")
             try:
                 if db.execute("SELECT 1 FROM receipts WHERE k=?",(key,)).fetchone():
                     counts['repeat']+=1
                     continue
-                deliver_fn(obj,bridge,"check")
-                if send:deliver_fn(obj,bridge,"send")
+                submit_item(obj, bridge, send, deliver_fn)
                 db.execute("INSERT INTO receipts VALUES(?,1)",(key,))
                 counts['confirmed' if send else 'validated']+=1
             except BaseException:
@@ -207,7 +175,7 @@ def main():
         print(json.dumps(dict(**stats,page=args.page,pages=(len(texts)+args.size-1)//args.size),ensure_ascii=False))
         for row in texts[start:start+args.size]:print(json.dumps(row,ensure_ascii=False))
         return
-    if not args.bridge or (args.action=='send' and not args.ledger):p.error("请指定收录工具与回执位置")
+    if args.action=='send' and not args.ledger:p.error("请指定回执位置")
     if stats["unreadable"]:print("部分原始分片不可读，须报告覆盖缺口",file=sys.stderr)
     print(json.dumps(submit(json.load(sys.stdin),evidence,args.bridge,args.ledger,args.action=='send')))
 if __name__=="__main__":

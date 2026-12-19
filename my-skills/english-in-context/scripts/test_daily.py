@@ -1,6 +1,5 @@
 import json, os, sqlite3, tempfile, unittest
 from pathlib import Path
-from unittest.mock import patch
 import daily as d
 from contextlib import closing
 
@@ -31,11 +30,11 @@ class Daily(unittest.TestCase):
  def test_receipt(self):
   x=dict(ref='a',content='review',meaning='复习',type='word',example='We review the lesson.')
   ev={'a':('t',0,'复习怎么说？'),'b':('t',0,'不要记录，别记')}
-  with tempfile.TemporaryDirectory() as tmp,patch.object(d,'local_word',return_value=None):
+  with tempfile.TemporaryDirectory() as tmp:
    calls=[]
    def mock(obj,path,action):
     self.assertNotIn('ref',obj);calls.append(action)
-   def submit(rows):return d.submit(rows,ev,Path(__file__),Path(tmp)/'log.sqlite3',True,mock)
+   def submit(rows):return d.submit(rows,ev,Path(__file__).resolve(),Path(tmp)/'log.sqlite3',True,mock)
    ev['1234567890abcdef00']=ev['a']
    self.assertNotIn('ref',d.prepare(dict(x,ref='1234567890abcdef00'),ev))
    with self.assertRaises(ValueError):d.prepare(dict(x,translation='电话12345678'),ev)
@@ -48,8 +47,6 @@ class Daily(unittest.TestCase):
     if mode=='send':raise ValueError("simulated connection loss")
    other=dict(x,meaning="审阅")
    with self.assertRaises(ValueError):
-    d.submit([other],ev,Path(__file__),Path(tmp)/'log.sqlite3',True,fail)
+    d.submit([other],ev,Path(__file__).resolve(),Path(tmp)/'log.sqlite3',True,fail)
    self.assertEqual(submit([other]),{'confirmed':1})
-   with patch.object(d,'local_word',return_value=('known',)):
-    self.assertEqual(submit([x]),{'known':1})
 if __name__=='__main__': unittest.main()

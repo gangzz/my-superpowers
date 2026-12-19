@@ -27,7 +27,7 @@
 | [skill-discovery](../my-skills/skill-discovery/SKILL.md) | 跨平台查找、比较和评估候选 Skill | [评估方法](../my-skills/skill-discovery/references/evaluate.md) · [测试](../my-skills/skill-discovery/test/) |
 | [structured-design](../my-skills/structured-design/SKILL.md) | 用图和短文解释复杂关系与流程 | [表达规范](../my-skills/structured-design/references/presentation-standard.md) · [系统架构示例](../my-skills/structured-design/references/engineering-system-example.md) |
 | [infographic-creator](../my-skills/infographic-creator/SKILL.md) | 将内容绘制为信息图、脑图或流程图 | [与结构化表达的分工](../my-skills/decisions/infographic-creator/2026-11-17-antv-weak-dependency.md) |
-| [english-in-context](../my-skills/english-in-context/SKILL.md) | 在交流中学习英语，按需提供发音和复习 | [日常使用设计](../my-skills/decisions/english-in-context/2026-12-15-inline-english.md) · [复习流程](../my-skills/english-in-context/references/daily.md) |
+| [english-in-context](../my-skills/english-in-context/SKILL.md) | 在交流中学习英语，按需提供发音和复习 | [日常使用设计](../my-skills/decisions/english-in-context/2026-12-15-inline-english.md) · [收录入口](../my-skills/english-in-context/references/capture.md) · [昨日收词](../my-skills/english-in-context/references/daily.md) |
 
 ### 飞书应用与消息
 
