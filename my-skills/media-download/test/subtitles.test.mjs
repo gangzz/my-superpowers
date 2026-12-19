@@ -8,7 +8,9 @@ import {selectAssets,normalizeSelectionPolicy} from '../src/core/selector.mjs';
 import {createDownloadPlan} from '../src/core/download-plan.mjs';
 import {validateManifest} from '../src/core/contracts.mjs';
 import {inspectSubtitleFile} from '../src/core/subtitle-verification.mjs';
-import {resolveYouTubeUrl,youtubeManifestFromInfo,createYouTubeExtractor} from '../src/extractors/youtube.mjs';
+import {resolveYouTubeUrl,createYouTubeExtractor} from '../src/extractors/youtube.mjs';
+import {captionsToVtt, matchesCaption, fetchCaptions} from '../src/fetchers/youtube-captions.mjs';
+import {EventEmitter} from 'node:events';
 import {createExtractorRegistry} from '../src/core/registry.mjs';
 import {createDownloadExecutor} from '../src/runtime/download-executor.mjs';
 import {createJobStore} from '../src/runtime/job-store.mjs';
@@ -18,7 +20,7 @@ const source={contentId:id,canonicalUrl:url};
 const vtt='WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nHello, world.\n\n00:00:01.000 --> 00:00:03.000\nOverlapping captions are valid.\n';
 const caption=(automatic=false)=>({id:automatic?'auto-en':'author-en',kind:'subtitle',format:'vtt',language:'en',automatic,isOriginal:true,access:{mode:'direct-http',url:'https://www.youtube.com/api/timedtext?sig=private'}});
 const video={id:'video',kind:'video',width:640,height:360,tracks:{video:true,audio:true},access:{mode:'direct-http',url:'https://v.googlevideo.com/video'}};
-const manifest=(assets=[video,caption(),caption(true)])=>({schemaVersion:1,source:{site:'youtube',...source},content:{kind:'video',title:'Fixture'},assets});
+const manifest=(assets=[video,caption(),caption(true)])=>({schemaVersion:1,engagement:{playCount:0},source:{site:'youtube',...source},content:{kind:'video',title:'Fixture'},assets});
 function folder(t){const path=mkdtempSync(join(tmpdir(),'caption-tests-'));t.after(()=>rmSync(path,{recursive:true,force:true}));return path;}
 
 test('subtitle resources preserve video content identity and require provenance',()=>{
@@ -48,29 +50,132 @@ test('YouTube URL matching accepts single works only',()=>{
  for(const u of [url,`https://youtu.be/${id}?t=2`,`https://www.youtube.com/shorts/${id}`])assert.equal(resolveYouTubeUrl(u).contentId,id);
  for(const u of ['https://youtube.com/@author','https://youtube.com/playlist?list=abc',`https://youtube.com.attacker.test/watch?v=${id}`])assert.equal(resolveYouTubeUrl(u),null);
 });
-test('YouTube manifest rejects identity swaps and machine-translated ASR tracks',()=>{
- const info={id,webpage_url:url,language:'en',formats:[],subtitles:{en:[{ext:'vtt',url:'https://www.youtube.com/api/timedtext?lang=en'}]},automatic_captions:{'en-orig':[{ext:'vtt',url:'https://www.youtube.com/api/timedtext?kind=asr'}],ja:[{ext:'vtt',url:'https://www.youtube.com/api/timedtext?tlang=ja'}]}};
- const m=validateManifest(youtubeManifestFromInfo(info,source));assert.equal(m.assets.length,2);assert.ok(m.assets.every(a=>a.isOriginal));
- assert.throws(()=>youtubeManifestFromInfo({...info,id:'differentid'},source),{code:'content_identity_mismatch'});
- assert.throws(()=>youtubeManifestFromInfo({...info,is_live:true},source),{code:'unsupported_content'});
+const track = (languageCode, kind = '') => ({
+  languageCode, kind, vssId: (kind ? 'a.' : '.') + languageCode,
+  baseUrl: 'https://www.youtube.com/api/timedtext?v=' + id + '&lang=' + languageCode
+    + (kind ? '&kind=' + kind : '') + '&sig=SECRET',
 });
-test('extraction ignores user configuration and sanitizes signed process errors',async()=>{
- let args;const ex=createYouTubeExtractor({run:async(cmd,a)=>{args=a;throw Error('https://private?sig=SECRET')}});
- await assert.rejects(ex.extract({url,job:{selectionPolicy:{subtitles:true,omitVideo:true}}}),error=>error.code==='youtube_extraction_failed'&&!error.message.includes('SECRET'));
- assert.ok(args.includes('--ignore-config')&&args.includes('--skip-download')&&args.includes('--no-playlist'));
+const player = {
+  playabilityStatus: {status:'OK'}, videoDetails: {videoId:id,lengthSeconds:'123'},
+  captions: {playerCaptionsTracklistRenderer:{
+    audioTracks: [{audioTrackId:'ja.10'},{audioTrackId:'en-US.4'}],
+    captionTracks: [track('ja','asr'),track('en','asr'),track('en'),track('fr'),
+      {...track('es'),baseUrl:track('es').baseUrl+'&tlang=es'},
+      {...track('it'),baseUrl:track('it').baseUrl.replace(id,'wrong-video')}],
+  }},
+};
+const policy = {subtitles:true,omitVideo:true};
+const extract = data => createYouTubeExtractor({getPlayer:async()=>data}).extract({url,job:{selectionPolicy:policy}});
+
+test('YouTube chooses the original authored track, excluding dubs, translations and unrelated works',async()=>{
+  const m=validateManifest(await extract(player));
+  assert.deepEqual(m.assets.slice(1).map(a=>a.language),['en','en','fr']);
+  assert.ok(!JSON.stringify(m).includes('SECRET'));
+  const choice=selectAssets(m,policy);
+  assert.equal(choice.assets.at(-1).access.caption.id,'.en');
+  assert.equal(choice.assets.at(-1).access.mode,'browser-playback');
+  assert.equal(selectAssets(m,{...policy,subtitleLanguages:['fr']}).assets.at(-1).isOriginal,false);
+  const noCaptions=await extract({...player,captions:null});
+  assert.throws(()=>selectAssets(noCaptions,policy),{code:'subtitles_unavailable'});
+  m.assets[1].access.caption.language='fr';
+  assert.throws(()=>validateManifest(m),/browser playback/);
 });
+
+test('automatic fallback must be original and explicitly allowed by policy',async()=>{
+  const list={captionTracks:[track('en','asr')]};
+  const m=await extract({...player,captions:{playerCaptionsTracklistRenderer:list}});
+  const choice=selectAssets(m,policy).assets.at(-1);
+  assert.equal(choice.automatic,true);
+  assert.equal(matchesCaption(track('en','asr').baseUrl,choice.access),true);
+  assert.throws(()=>selectAssets(m,{...policy,allowAutomaticSubtitles:false}),{code:'subtitles_unavailable'});
+});
+
+test('YouTube combined delivery uses one metadata read and the same page for both resources',async t=>{
+  let reads=0;
+  const page={};
+  const fetched=[];
+  const extractor=createYouTubeExtractor({getPlayer:async()=>{reads++;return player}});
+  const runtime=createDownloadExecutor({
+    registry:createExtractorRegistry([extractor]),outputDirectory:folder(t),
+    playbackFetcher:{async fetch({page:actual,access,partialPath}){
+      assert.equal(actual,page);
+      fetched.push(access.caption?.id??'video');
+      writeFileSync(partialPath,access.caption?vtt:'video');
+    }},
+    inspect:async()=>({bytes:5,duration:123,video:{width:640,height:360},audio:{}}),
+  });
+  const result=await runtime.executeDownload({page,job:{url,selectionPolicy:{subtitles:true}}});
+  assert.equal(reads,1);
+  assert.deepEqual(fetched,['.en','video']);
+  assert.equal(result.subtitles.length,1);
+  assert.equal(result.videoOmitted,false);
+});
+
+const json3 = {events:[{id:1},{tStartMs:500,dDurationMs:1800,segs:[{utf8:'A & '},{utf8:'<B>'}]},
+  {segs:[{utf8:'\n'}]}, {tStartMs:3600000,dDurationMs:500,segs:[{utf8:'End'}]}]};
+test('player captions preserve text and timestamps and reject empty or invalid tracks',()=>{
+  const text=captionsToVtt(json3);
+  assert.match(text,/00:00:00.500 --> 00:00:02.300\nA &amp; &lt;B&gt;/);
+  assert.match(text,/01:00:00.000 --> 01:00:00.500\nEnd/);
+  assert.throws(()=>captionsToVtt({events:[]}));
+  assert.throws(()=>captionsToVtt({events:[{segs:[{utf8:'No timing'}]}]}));
+});
+
+test('caption capture matches the selected response even during navigation and always removes its listener',async t=>{
+  const access=(await extract(player)).assets.find(a=>a.access.caption?.id==='.en').access;
+  const target=track('en').baseUrl;
+  for(const invalid of [track('en','asr').baseUrl,track('fr').baseUrl,target+'&tlang=es',target+'&name=other',
+    target.replace(id,'ad-video-id'),target.replace('www.youtube.com','evil.test')]){
+    assert.equal(matchesCaption(invalid,access),false);
+  }
+  const page=new EventEmitter();
+  page.url=()=>url;
+  const partialPath=join(folder(t),'test.partial');
+  page.goto=async()=>page.emit('response',{status:()=>200,url:()=>target,body:async()=>Buffer.from(JSON.stringify(json3))});
+  await fetchCaptions({page,access,partialPath});
+  assert.equal(inspectSubtitleFile({filePath:partialPath}).cueCount,2);
+  assert.equal(page.listenerCount('response'),0);
+  page.goto=async()=>{throw Error('failed')};
+  await assert.rejects(fetchCaptions({page,access,partialPath}));
+  assert.equal(page.listenerCount('response'),0);
+});
+
+test('caption sign-in and wrong-page redirects propagate structured codes and clean up',async t=>{
+  const access=(await extract(player)).assets.find(a=>a.access.caption?.id==='.en').access;
+  for(const [redirectUrl,expectedCode] of [
+    ['https://accounts.google.com/ServiceLogin','login_required'],
+    ['https://www.youtube.com/watch?v=othervideo1','content_identity_mismatch'],
+  ]){
+    const dir=folder(t);
+    const page=new EventEmitter();
+    page.url=()=>redirectUrl;
+    page.goto=async()=>{};
+    const runtime=createDownloadExecutor({
+      registry:createExtractorRegistry([createYouTubeExtractor({getPlayer:async()=>player})]),
+      outputDirectory:dir,
+      playbackFetcher:{fetch:({page:p,access:a,partialPath})=>fetchCaptions({page:p,access:a,partialPath})},
+    });
+    await assert.rejects(
+      runtime.executeDownload({page,job:{url,selectionPolicy:{subtitles:true,omitVideo:true}}}),
+      {code:expectedCode},
+    );
+    assert.equal(page.listenerCount('response'),0);
+    assert.deepEqual(readdirSync(dir),[]);
+  }
+});
+
 function executor(t,{text=vtt,mediaFails=false,assets}={}){
  const path=folder(t),seen=[];
- const transport={async transfer({access,partialPath}){seen.push(access.url);if(mediaFails&&!access.url.includes('timedtext'))throw Error('media failure');writeFileSync(partialPath,access.url.includes('timedtext')?text:'media');}};
+ const fetcher={async fetch({access,partialPath}){seen.push(access.url);if(mediaFails&&!access.url.includes('timedtext'))throw Error('media failure');writeFileSync(partialPath,access.url.includes('timedtext')?text:'media');}};
  const registry=createExtractorRegistry([{id:'fixture',browserCapability:'no-browser',matches:()=>true,extract:async()=>manifest(assets)}]);
- return {path,seen,runtime:createDownloadExecutor({registry,outputDirectory:path,nodeHttpTransport:transport,subtitleHttpTransport:transport,
+ return {path,seen,runtime:createDownloadExecutor({registry,outputDirectory:path,httpFetcher:fetcher,subtitleHttpFetcher:fetcher,
   inspect:async()=>({bytes:5,duration:3,video:{width:640,height:360},audio:{}}),digest:async file=>createHash('sha256').update(readFileSync(file)).digest('hex')})};
 }
 test('subtitle-only delivery makes no video requests and writes verified provenance',async t=>{
  const {runtime,path,seen}=executor(t);const result=await runtime.executeDownload({job:{url,selectionPolicy:{subtitles:true,omitVideo:true}}});
  assert.equal(result.videoOmitted,true);assert.equal(seen.length,1);assert.ok(seen[0].includes('timedtext'));
  assert.ok(readdirSync(path).every(name=>name.endsWith('.vtt')||name.endsWith('.vtt.source.json')));
- const record=JSON.parse(readFileSync(result.subtitles[0].sourcePath));assert.equal(record.source.contentId,id);assert.equal(record.verification.cueCount,2);assert.ok(!JSON.stringify(record).includes('private'));
+ const record=JSON.parse(readFileSync(result.subtitles[0].sourcePath));assert.equal(record.source.contentId,id);assert.equal(record.verification.cueCount,2);assert.equal(record.engagement.playCount,0);assert.equal(record.access.transport,'NodeHttpTransport');assert.ok(!JSON.stringify(record).includes('private'));
 });
 test('video plus captions shares one extraction and keeps legacy MP4 sidecar',async t=>{
  const {runtime,seen}=executor(t);const result=await runtime.executeDownload({job:{url,selectionPolicy:{subtitles:true}}});

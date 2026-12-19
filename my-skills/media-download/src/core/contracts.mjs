@@ -3,7 +3,7 @@ const ASSET_KINDS = new Set(['video', 'audio', 'image', 'subtitle']);
 const ACCESS_MODES = new Set(['direct-http', 'browser-session', 'browser-page', 'browser-playback']);
 const BROWSER_CAPABILITIES = new Set(['no-browser', 'visible-required', 'headless-verified']);
 const ACCESS_STATES = new Set(['ready', 'login_required', 'captcha', 'unavailable']);
-const ENGAGEMENT_FIELDS = new Set(['likeCount', 'favoriteCount', 'commentCount', 'shareCount']);
+const ENGAGEMENT_FIELDS = new Set(['likeCount', 'favoriteCount', 'commentCount', 'shareCount', 'playCount', 'downloadCount']);
 
 function requiredString(value, name) {
   if (typeof value !== 'string' || value.trim() === '') throw new TypeError(`${name} is required`);
@@ -70,6 +70,10 @@ export function validateManifest(manifest) {
   optionalString(manifest.content.title, 'manifest.content.title');
   optionalString(manifest.content.description, 'manifest.content.description');
   optionalNumber(manifest.content.duration, 'manifest.content.duration');
+  if (manifest.verification != null) {
+    optionalNumber(manifest.verification.durationTolerance, 'verification.durationTolerance');
+    if (typeof manifest.verification.dimensions !== 'boolean') throw new TypeError('verification.dimensions must be boolean');
+  }
   if (manifest.content.tags != null) {
     if (!Array.isArray(manifest.content.tags)) throw new TypeError('manifest.content.tags must be an array');
     for (const [index, tag] of manifest.content.tags.entries()) {
@@ -101,11 +105,14 @@ export function validateManifest(manifest) {
     if (!ASSET_KINDS.has(asset?.kind)) throw new TypeError(`asset.kind is invalid: ${id}`);
     if (!ACCESS_MODES.has(asset?.access?.mode)) throw new TypeError(`asset.access.mode is invalid: ${id}`);
     if (asset.access.mode === 'browser-playback') {
-      if (asset.kind !== 'video' || manifest.source.site !== 'youtube'
+      const caption = asset.access.caption;
+      if ((asset.kind === 'subtitle'
+        ? !caption?.id || caption.language !== asset.language || caption.automatic !== asset.automatic
+        : asset.kind !== 'video' || caption != null)
         || asset.access.contentId !== manifest.source.contentId
         || asset.access.url !== manifest.source.canonicalUrl
         || !(asset.access.duration > 0) || !Number.isFinite(asset.access.duration)) {
-        throw new TypeError('browser playback requires a known YouTube video and duration');
+        throw new TypeError('browser playback requires a known video and duration');
       }
     }
     if (asset.kind === 'subtitle') {
@@ -118,6 +125,7 @@ export function validateManifest(manifest) {
     }
     optionalNumber(asset?.width, `asset.width: ${id}`);
     optionalNumber(asset?.height, `asset.height: ${id}`);
+    optionalNumber(asset?.qualityHeight, 'asset.qualityHeight');
     optionalNumber(asset?.bitrate, `asset.bitrate: ${id}`);
     if (asset.kind === 'image' && !Number.isInteger(asset.order)) {
       throw new TypeError(`image asset.order is required: ${id}`);

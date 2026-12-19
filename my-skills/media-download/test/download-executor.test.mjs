@@ -18,10 +18,10 @@ import { createDownloadExecutor } from '../src/runtime/download-executor.mjs';
 test('optional comment failure is recorded separately and does not discard a verified video',async t=>{
  const outputDirectory=mkdtempSync(join(tmpdir(),'comment-sidecar-'));t.after(()=>rmSync(outputDirectory,{recursive:true,force:true}));
  const source={site:'douyin',contentId:'123',canonicalUrl:'https://www.douyin.com/video/123'};
- const registry=createExtractorRegistry([{id:'douyin',browserCapability:'visible-required',matches:()=>true,async extract(){return {schemaVersion:1,source,content:{kind:'video'},assets:[{id:'a',kind:'video',isCurrent:true,tracks:{video:true,audio:true},access:{mode:'browser-page',url:'https://media.example/a'}}]}}}]);
- const executor=createDownloadExecutor({registry,outputDirectory,browserPageTransport:{async transfer({partialPath}){writeFileSync(partialPath,'media')}},inspect:async()=>({bytes:5,duration:1,video:{width:10,height:10},audio:{}}),digest:async()=>'hash',collectComments:async()=>{throw Error('private network details')}});
+ const registry=createExtractorRegistry([{id:'douyin',collectComments:async()=>{throw Error('private network details')},browserCapability:'visible-required',matches:()=>true,async extract(){return {schemaVersion:1,source,content:{kind:'video'},assets:[{id:'a',kind:'video',isCurrent:true,tracks:{video:true,audio:true},access:{mode:'browser-page',url:'https://media.example/a'}}]}}}]);
+ const executor=createDownloadExecutor({registry,outputDirectory,browserPageFetcher:{async fetch({partialPath}){writeFileSync(partialPath,'media')}},inspect:async()=>({bytes:5,duration:1,video:{width:10,height:10},audio:{}}),digest:async()=>'hash'});
  const result=await executor.executeDownload({job:{url:source.canonicalUrl,commentsLimit:40},page:{}});
- assert.equal(result.commentsStatus,'unavailable');assert.equal(result.commentsCount,0);assert.equal(existsSync(result.outputPath),true);assert.equal(JSON.parse(readFileSync(result.commentsPath,'utf8')).source.contentId,'123');assert.equal(JSON.parse(readFileSync(result.sourcePath,'utf8')).schemaVersion,2);
+ assert.equal(JSON.parse(readFileSync(result.commentsPath,'utf8')).reason,'comment_collection_failed');assert.equal(result.commentsStatus,'unavailable');assert.equal(result.commentsCount,0);assert.equal(existsSync(result.outputPath),true);assert.equal(JSON.parse(readFileSync(result.commentsPath,'utf8')).source.contentId,'123');assert.equal(JSON.parse(readFileSync(result.sourcePath,'utf8')).schemaVersion,2);
 });
 
 test('执行器只在媒体检查通过后提交正式文件和无敏感 URL 的来源记录', async (t) => {
@@ -51,6 +51,8 @@ test('执行器只在媒体检查通过后提交正式文件和无敏感 URL 的
         engagement: {
           likeCount: 120,
           favoriteCount: 30,
+          playCount: 1234,
+          downloadCount: 0,
         },
         assets: [{
           id: 'combined-current',
@@ -64,8 +66,8 @@ test('执行器只在媒体检查通过后提交正式文件和无敏感 URL 的
       };
     },
   };
-  const browserPageTransport = {
-    async transfer({ partialPath }) {
+  const browserPageFetcher = {
+    async fetch({ partialPath }) {
       writeFileSync(partialPath, Buffer.from('verified-media'));
       return { partialPath, bytes: 14 };
     },
@@ -80,7 +82,7 @@ test('执行器只在媒体检查通过后提交正式文件和无敏感 URL 的
   const executor = createDownloadExecutor({
     registry: createExtractorRegistry([extractor]),
     outputDirectory,
-    browserPageTransport,
+    browserPageFetcher,
     inspect,
     digest: async () => 'digest',
     clock: () => 0,
@@ -117,6 +119,8 @@ test('执行器只在媒体检查通过后提交正式文件和无敏感 URL 的
   assert.deepEqual(source.engagement, {
     likeCount: 120,
     favoriteCount: 30,
+    playCount: 1234,
+    downloadCount: 0,
   });
   assert.deepEqual(source.access.transports, ['browser-page-stream']);
 });
@@ -148,8 +152,8 @@ test('来源记录提交失败时回滚已经改名的媒体文件', async (t) =
   const executor = createDownloadExecutor({
     registry: createExtractorRegistry([extractor]),
     outputDirectory,
-    browserPageTransport: {
-      async transfer({ partialPath }) {
+    browserPageFetcher: {
+      async fetch({ partialPath }) {
         writeFileSync(partialPath, Buffer.from('verified-media'));
       },
     },

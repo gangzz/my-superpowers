@@ -57,6 +57,8 @@ function mapJob(row) {
   return Object.freeze({
     id: row.id,
     url: row.url,
+    profile: row.profile ?? 'skill',
+    ...(row.parts_json && row.parts_json !== 'null' ? {requiresResubmit:true} : {}),
     expectedVideo: parseJson(row.expected_video_json),
     selectionPolicy: parseJson(row.selection_policy_json),
     outputDirectory: row.output_directory,
@@ -172,6 +174,7 @@ export function createJobStore({
     CREATE INDEX IF NOT EXISTS browser_commands_queue
       ON browser_commands(status, created_at);
   `);
+  ensureColumn(database, 'download_jobs', 'profile', 'TEXT');
   ensureColumn(database, 'download_jobs', 'expected_video_json', 'TEXT');
   ensureColumn(database, 'download_jobs', 'output_directory', 'TEXT');
   ensureColumn(database, 'download_jobs', 'comments_limit', 'INTEGER');
@@ -181,7 +184,17 @@ export function createJobStore({
   ensureColumn(database, 'browser_commands', 'result_json', 'TEXT');
 
   return Object.freeze({
-    submitDownload({ url, expectedVideo = null, outputDirectory = null, commentsLimit = null, selectionPolicy = null } = {}) {
+    submitDownloads(requests) {
+      return immediateTransaction(database, () => requests.map(request => this.submitDownload(request)));
+    },
+
+    queuedDownloads() {
+      return database.prepare("SELECT * FROM download_jobs WHERE status='queued' ORDER BY created_at, rowid").all().map(mapJob);
+    },
+
+    submitDownload({ url, profile = 'skill', parts = null, expectedVideo = null, outputDirectory = null, commentsLimit = null, selectionPolicy = null } = {}) {
+      if (parts != null) throw new TypeError('Submit one URL per download');
+      if (!['skill', 'chrome'].includes(profile)) throw new TypeError('Invalid profile');
       if(commentsLimit!==null&&(!Number.isInteger(commentsLimit)||commentsLimit<1||commentsLimit>40))throw new TypeError('commentsLimit must be 1..40');
       const normalizedSelection = selectionPolicy == null ? null : normalizeSelectionPolicy(selectionPolicy);
       const normalizedUrl = normalizeHttpUrl(url);
@@ -191,8 +204,8 @@ export function createJobStore({
       const timestamp = nowIso(clock);
       database.prepare(`
         INSERT INTO download_jobs (
-          id, url, expected_video_json, output_directory, comments_limit, selection_policy_json, status, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?)
+          id, url, expected_video_json, output_directory, comments_limit, selection_policy_json, profile, status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
       `).run(
         id,
         normalizedUrl,
@@ -200,6 +213,7 @@ export function createJobStore({
         normalizedOutputDirectory,
         commentsLimit,
         normalizedSelection == null ? null : JSON.stringify(normalizedSelection),
+        profile,
         timestamp,
         timestamp,
       );

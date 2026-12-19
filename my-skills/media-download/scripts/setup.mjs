@@ -8,8 +8,8 @@ import { fileURLToPath } from 'node:url';
 const skillRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const mode = process.argv[2] ?? '--check';
 
-if (!['--check', '--check-x', '--check-youtube', '--install'].includes(mode) || process.argv.length > 3) {
-  console.error('Usage: node scripts/setup.mjs [--check|--check-x|--check-youtube|--install]');
+if (!['--check', '--install'].includes(mode) || process.argv.length > 3) {
+  console.error('Usage: node scripts/setup.mjs [--check|--install]');
   process.exit(2);
 }
 
@@ -42,10 +42,6 @@ function systemIssues() {
   if (!commandAvailable('npm')) issues.push('找不到 npm');
   if (!commandAvailable('ffmpeg', ['-version'])) issues.push('找不到 ffmpeg');
   if (!commandAvailable('ffprobe', ['-version'])) issues.push('找不到 ffprobe');
-  const requiresYtDlp = mode === '--check-x' || mode === '--check-youtube';
-  if (requiresYtDlp && !commandAvailable('yt-dlp')) {
-    issues.push('X 视频或 YouTube 字幕发现需要 PATH 中可用的 yt-dlp；请单独安装或更新后重试');
-  }
   return issues;
 }
 
@@ -53,7 +49,8 @@ async function runtimeIssues() {
   const issues = [];
   try {
     const { chromium } = await import('patchright');
-    const executable = chromium.executablePath();
+    const { defaultChromePath } = await import('../src/runtime/default-runtime.mjs');
+    const executable = defaultChromePath() ?? chromium.executablePath();
     if (!executable || !existsSync(executable)) {
       issues.push('Patchright Chromium 尚未安装');
     }
@@ -78,7 +75,9 @@ if (baseIssues.length) {
 if (mode === '--install') {
   try {
     run(commandName('npm'), ['ci', '--omit=dev', '--prefix', skillRoot]);
-    run(process.execPath, [join(skillRoot, 'node_modules', 'patchright', 'cli.js'), 'install', 'chromium']);
+    if ((await runtimeIssues()).length) {
+      run(process.execPath, [join(skillRoot, 'node_modules', 'patchright', 'cli.js'), 'install', 'chromium']);
+    }
   } catch (error) {
     console.error(`media-download 运行依赖安装失败：${error.message}`);
     process.exit(1);

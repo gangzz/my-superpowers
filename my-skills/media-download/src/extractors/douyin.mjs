@@ -1,3 +1,5 @@
+import { collectDouyinComments } from './douyin-comments.mjs';
+
 const DOUYIN_HOSTS = new Set([
   'douyin.com',
   'www.douyin.com',
@@ -271,6 +273,8 @@ async function readTargetRenderData(page, contentId) {
       ['favoriteCount', firstCount(statistics, ['collect_count', 'collectCount', 'favorite_count', 'favoriteCount'])],
       ['commentCount', firstCount(statistics, ['comment_count', 'commentCount'])],
       ['shareCount', firstCount(statistics, ['share_count', 'shareCount'])],
+      ['playCount', firstCount(statistics, ['play_count', 'playCount'])],
+      ['downloadCount', firstCount(statistics, ['download_count', 'downloadCount'])],
     ].filter(([, value]) => value != null));
 
     return {
@@ -358,6 +362,7 @@ export function createDouyinExtractor({
 } = {}) {
   return Object.freeze({
     id: 'douyin',
+    collectComments: collectDouyinComments,
     browserCapability: 'headless-verified',
 
     matches(value) {

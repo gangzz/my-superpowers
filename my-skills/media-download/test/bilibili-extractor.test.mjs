@@ -60,20 +60,22 @@ function fakePage() {
   const response = playInfoResponse();
   return {
     navigatedTo: null,
-    responsePredicate: null,
-    waitForResponse(predicate) {
-      this.responsePredicate = predicate;
-      assert.equal(predicate(response), true);
-      return Promise.resolve(response);
-    },
     async goto(url) {
       this.navigatedTo = url;
       return { status: () => 200 };
     },
     url() { return `https://www.bilibili.com/video/${BVID}/`; },
     async title() { return '目标视频_哔哩哔哩_bilibili'; },
-    async evaluate(operation) {
+    async evaluate(operation, arg) {
+      if (operation.toString().includes('/x/web-interface/view')) {
+        return {bvid:arg,title:'目标视频',desc:'目标简介',pages:Array.from({length:20},(_,i)=>({page:i+1,cid:41725527823+i}))};
+      }
+      if (operation.toString().includes('/x/player/playurl')) {
+        this.query=arg;
+        return response.json();
+      }
       const source = operation.toString();
+      if (source.includes('pause()')) return null;
       if (source.includes('navigator.userAgent')) {
         return { userAgent: 'Fixture Browser', acceptLanguage: 'zh-CN' };
       }
@@ -93,9 +95,9 @@ test('B 站作品 ID 只从标准视频页解析', () => {
   assert.equal(extractBilibiliContentId('https://example.com/video/BV1nLYh6uEH8'), null);
 });
 
-test('Extractor 用页面自身 playurl 响应生成绑定到目标 BV 号的 DASH 轨道', async () => {
+test('Extractor 使用已核实的目标 CID 请求 DASH 轨道', async () => {
   const page = fakePage();
-  const extractor = createBilibiliExtractor({ discoveryTimeoutMs: 100 });
+  const extractor = createBilibiliExtractor();
   const manifest = await extractor.extract({
     url: `https://www.bilibili.com/video/${BVID}/?spm_id_from=333.1007`,
     page,
@@ -106,6 +108,7 @@ test('Extractor 用页面自身 playurl 响应生成绑定到目标 BV 号的 DA
     site: 'bilibili',
     contentId: BVID,
     canonicalUrl: `https://www.bilibili.com/video/${BVID}/`,
+    page:1, cid:41725527823, label:'1',
   });
   assert.deepEqual(manifest.content, {
     kind: 'video',
@@ -126,13 +129,13 @@ test('Extractor 用页面自身 playurl 响应生成绑定到目标 BV 号的 DA
     'https://backup-two.example/video-avc.m4s?deadline=private',
   ]);
   assert.equal(manifest.assets[0].access.requestHeaders['user-agent'], 'Fixture Browser');
-  assert.equal(manifest.evidence.identityRule, 'input-bvid -> playurl request bvid -> DASH tracks');
-  assert.equal(manifest.evidence.discovery, 'browser-page-playurl-response');
+  assert.equal(manifest.evidence.identityRule, 'view BV + page -> CID -> DASH tracks');
+  assert.equal(manifest.evidence.discovery, 'browser-page-playurl-api');
 });
 
 test('Extractor 清理分享参数但保留多 P 的 p 参数', async () => {
   const page = fakePage();
-  const extractor = createBilibiliExtractor({ discoveryTimeoutMs: 100 });
+  const extractor = createBilibiliExtractor();
   const manifest = await extractor.extract({
     url: `https://www.bilibili.com/video/${BVID}/?p=2&share_source=copy_web&vd_source=private`,
     page,
@@ -144,24 +147,18 @@ test('Extractor 清理分享参数但保留多 P 的 p 参数', async () => {
   assert.equal(JSON.stringify(manifest.source).includes('private'), false);
 });
 
-test('共享 Context 未产生新 playurl 响应时回退到页面显式 API', async () => {
+test('首 P 不采纳同 BV 其他 CID 的并发播放响应', async () => {
   const page = fakePage();
-  page.waitForResponse = () => Promise.reject(new Error('no new response'));
-  const originalEvaluate = page.evaluate.bind(page);
-  page.evaluate = async (operation) => {
-    if (operation.toString().includes('/x/web-interface/view')) {
-      return { payload: await playInfoResponse().json(), cid: '41725527823' };
-    }
-    return originalEvaluate(operation);
-  };
-
-  const extractor = createBilibiliExtractor({ discoveryTimeoutMs: 10 });
+  page.waitForResponse = async () => ({...playInfoResponse(),
+    url: () => 'https://api.bilibili.com/x/player/wbi/playurl?bvid=' + BVID + '&cid=41725527824'});
+  const extractor = createBilibiliExtractor();
   const manifest = await extractor.extract({
     url: `https://www.bilibili.com/video/${BVID}/`,
     page,
   });
 
   assert.equal(manifest.evidence.discovery, 'browser-page-playurl-api');
+  assert.equal(page.query.cid, '41725527823');
   assert.equal(manifest.evidence.cid, '41725527823');
   assert.equal(manifest.assets.length, 3);
 });

@@ -4,10 +4,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
-import { BrowserSessionTransport } from '../src/transports/browser-session.mjs';
+import { BrowserSessionFetcher } from '../src/fetchers/browser-session.mjs';
 
-test('BrowserSessionTransport 使用浏览器会话材料按 Range 分段流式写盘', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'browser-session-transport-'));
+test('BrowserSessionFetcher 使用浏览器会话材料按 Range 分段流式写盘', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'browser-session-fetcher-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const partialPath = join(root, 'video.mp4.partial');
   const body = Buffer.from('0123456789');
@@ -23,8 +23,8 @@ test('BrowserSessionTransport 使用浏览器会话材料按 Range 分段流式�
       headers: { 'content-range': `bytes ${start}-${end}/${body.byteLength}` },
     });
   };
-  const transport = new BrowserSessionTransport({ maxBytes: 64, requestBytes: 4, fetchImpl });
-  const result = await transport.transfer({
+  const fetcher = new BrowserSessionFetcher({ maxBytes: 64, requestBytes: 4, fetchImpl });
+  const result = await fetcher.fetch({
     context: { async cookies() { return [{ name: 'sessionid', value: 'secret' }]; } },
     page: { url: () => 'https://www.douyin.com/video/one' },
     access: {
@@ -43,11 +43,11 @@ test('BrowserSessionTransport 使用浏览器会话材料按 Range 分段流式�
   assert.equal(requests[0].headers['user-agent'], 'Fixture Browser');
 });
 
-test('BrowserSessionTransport 拒绝超过上限的 Content-Range 并清理 partial', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'browser-session-transport-limit-'));
+test('BrowserSessionFetcher 拒绝超过上限的 Content-Range 并清理 partial', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'browser-session-fetcher-limit-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const partialPath = join(root, 'video.mp4.partial');
-  const transport = new BrowserSessionTransport({
+  const fetcher = new BrowserSessionFetcher({
     maxBytes: 8,
     requestBytes: 4,
     fetchImpl: async () => new Response(Buffer.from('0123'), {
@@ -57,7 +57,7 @@ test('BrowserSessionTransport 拒绝超过上限的 Content-Range 并清理 part
   });
 
   await assert.rejects(
-    transport.transfer({
+    fetcher.fetch({
       context: { async cookies() { return []; } },
       access: { mode: 'browser-session', url: 'https://media.example/video.mp4' },
       partialPath,
@@ -67,13 +67,13 @@ test('BrowserSessionTransport 拒绝超过上限的 Content-Range 并清理 part
   assert.equal(existsSync(partialPath), false);
 });
 
-test('BrowserSessionTransport 在主 CDN 失败后从头改用备用地址', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'browser-session-transport-fallback-'));
+test('BrowserSessionFetcher 在主 CDN 失败后从头改用备用地址', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'browser-session-fetcher-fallback-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const partialPath = join(root, 'video.m4s.partial');
   const body = Buffer.from('fallback-media');
   const requested = [];
-  const transport = new BrowserSessionTransport({
+  const fetcher = new BrowserSessionFetcher({
     maxBytes: 64,
     requestBytes: 64,
     async fetchImpl(url) {
@@ -86,7 +86,7 @@ test('BrowserSessionTransport 在主 CDN 失败后从头改用备用地址', asy
     },
   });
 
-  const result = await transport.transfer({
+  const result = await fetcher.fetch({
     context: { async cookies() { return []; } },
     page: { url: () => 'https://www.bilibili.com/video/BV1nLYh6uEH8/' },
     access: {

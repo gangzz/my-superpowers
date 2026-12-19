@@ -12,6 +12,6 @@
 ## 验收条件
 
 - Extractor 只返回属于目标 `RENDER_DATA` 对象的媒体候选，不接收 `NetworkProbe`。
-- `RENDER_DATA` 没有可靠当前标记时按共享 Selector 的回退规则选择合并资源；不存在合并资源时才选择视频轨与音频轨。
-- BrowserSessionTransport 逐段校验 `Content-Range`、总大小和实际写入字节，失败时删除 `.partial`。
+- 共享 Selector 优先满足清晰度要求，同一分辨率下优先选择音视频合并资源。
+- BrowserSessionFetcher 逐段校验 `Content-Range`、总大小和实际写入字节，失败时删除 `.partial`。
 - 最终文件必须通过媒体轨道、尺寸、大小和 SHA256 验证后才能改名并报告成功。

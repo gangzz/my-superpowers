@@ -1,3 +1,5 @@
+import { resolvePart, loadIndex, loadTrack, requestQuality, tierHeight } from './bilibili-parts.mjs';
+
 const BILIBILI_HOSTS = new Set([
   'bilibili.com',
   'www.bilibili.com',
@@ -27,15 +29,19 @@ function isBilibiliHost(hostname) {
 export function extractBilibiliContentId(value) {
   const url = parseHttpUrl(value);
   if (!url || !isBilibiliHost(url.hostname)) return null;
-  const match = url.pathname.match(/\/video\/(BV[0-9A-Za-z]{10})(?:\/|$)/u);
+  const match = url.pathname.match(/^\/video\/(BV[0-9A-Za-z]{10})\/?$/u);
   return match?.[1] ?? null;
 }
 
 function canonicalVideoUrl(value, bvid) {
   const input = parseHttpUrl(value);
-  const part = input?.searchParams.get('p');
+  const values = input.searchParams.getAll('p');
+  const part = values[0];
+  if (values.length > 1 || (part !== undefined && !/^[1-9]\d{0,4}$/u.test(part))) {
+    throw codedError('part_not_found', 'Invalid Bilibili part');
+  }
   const canonical = new URL(`https://www.bilibili.com/video/${bvid}/`);
-  if (/^[2-9]\d*$/u.test(part ?? '')) canonical.searchParams.set('p', part);
+  if (Number(part) > 1) canonical.searchParams.set('p', part);
   return canonical.toString();
 }
 
@@ -63,20 +69,6 @@ async function readPageRequestHeaders(page) {
   };
 }
 
-async function readPageMetadata(page) {
-  try {
-    return await page.evaluate(() => ({
-      title: document.querySelector('meta[property="og:title"]')?.content ?? document.title ?? null,
-      description: document.querySelector('meta[name="description"]')?.content ?? null,
-    }));
-  } catch {
-    return {
-      title: typeof page?.title === 'function' ? await page.title() : null,
-      description: null,
-    };
-  }
-}
-
 async function pageAccessState(page) {
   try {
     return await page.evaluate(() => {
@@ -90,16 +82,6 @@ async function pageAccessState(page) {
     });
   } catch {
     return { state: 'unavailable' };
-  }
-}
-
-function matchesPlayInfoResponse(response, bvid) {
-  try {
-    const url = new URL(response.url());
-    return url.pathname === '/x/player/wbi/playurl'
-      && url.searchParams.get('bvid')?.toLowerCase() === bvid.toLowerCase();
-  } catch {
-    return false;
   }
 }
 
@@ -127,43 +109,6 @@ function inputPartNumber(value) {
   return Number.isInteger(part) && part > 0 ? part : 1;
 }
 
-async function fetchPlayInfoFromPage(page, { bvid, part }) {
-  return page.evaluate(async ({ targetBvid, targetPart }) => {
-    const requestJson = async (url) => {
-      const response = await fetch(url, {
-        credentials: 'include',
-        headers: { accept: 'application/json, text/plain, */*' },
-      });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      return response.json();
-    };
-
-    const viewUrl = new URL('https://api.bilibili.com/x/web-interface/view');
-    viewUrl.searchParams.set('bvid', targetBvid);
-    const view = await requestJson(viewUrl);
-    if (view?.code !== 0 || view?.data?.bvid?.toLowerCase() !== targetBvid.toLowerCase()) {
-      throw new Error(`view API did not return target BV: ${view?.message ?? view?.code ?? 'unknown'}`);
-    }
-    const pages = Array.isArray(view.data.pages) ? view.data.pages : [];
-    const targetPage = pages.find(({ page: pageNumber }) => Number(pageNumber) === targetPart)
-      ?? pages[targetPart - 1]
-      ?? (targetPart === 1 ? { cid: view.data.cid } : null);
-    const cid = Number(targetPage?.cid);
-    if (!Number.isSafeInteger(cid) || cid <= 0) throw new Error(`part ${targetPart} has no CID`);
-
-    const playUrl = new URL('https://api.bilibili.com/x/player/playurl');
-    for (const [name, value] of Object.entries({
-      bvid: targetBvid,
-      cid: String(cid),
-      qn: '0',
-      fnval: '4048',
-      fourk: '1',
-    })) playUrl.searchParams.set(name, value);
-    const payload = await requestJson(playUrl);
-    return { payload, cid: String(cid) };
-  }, { targetBvid: bvid, targetPart: part });
-}
-
 function dashAssets({ data, requestHeaders }) {
   const videos = Array.isArray(data?.dash?.video) ? data.dash.video : [];
   const audios = Array.isArray(data?.dash?.audio) ? data.dash.audio : [];
@@ -176,6 +121,8 @@ function dashAssets({ data, requestHeaders }) {
     assets.push({
       id: `bilibili:video-${String(index + 1).padStart(4, '0')}`,
       kind: 'video',
+      qualityHeight: tierHeight(quality),
+      qualityId: quality,
       width: Number(track.width) || null,
       height: Number(track.height) || null,
       bitrate: Number(track.bandwidth) || null,
@@ -213,9 +160,48 @@ function dashAssets({ data, requestHeaders }) {
   return assets;
 }
 
+function makeManifest({bvid, canonicalUrl, payload, cid, discovery, requestHeaders, metadata, part}) {
+  if (payload?.code !== 0 || !payload?.data) {
+    throw codedError('playinfo_failed', `Bilibili playurl failed: ${payload?.message ?? payload?.code ?? 'unknown'}`);
+  }
+
+  if (part?.duration && (!payload.data.timelength || Math.abs(payload.data.timelength / 1000 - part.duration) > 2)) {
+    throw codedError('content_identity_mismatch', 'Bilibili duration does not match selected part');
+  }
+  const assets = dashAssets({ data: payload.data, requestHeaders });
+  for (const asset of assets) {
+    asset.access.retryRanges = true;
+    if (discovery === 'chrome-bilibili-playurl') {
+      asset.access.mode = 'direct-http';
+      asset.access.rejectRedirects = true;
+    }
+  }
+  if (!assets.some(({ kind }) => kind === 'video') || !assets.some(({ kind }) => kind === 'audio')) {
+    throw codedError('target_media_missing', 'Bilibili playurl has no usable DASH video and audio tracks');
+  }
+  return {
+    schemaVersion: 1,
+    source: { site: 'bilibili', contentId: bvid, canonicalUrl,
+      page:part.page, cid:part.cid, label:part.label },
+    verification: {dimensions:true, durationTolerance:2},
+    content: {
+      kind: 'video',
+      title: cleanTitle(metadata?.title),
+      description: metadata?.description ?? null,
+      duration: Number(payload.data.timelength) > 0 ? Number(payload.data.timelength) / 1000 : null,
+    },
+    assets,
+    evidence: {
+      identityRule: 'view BV + page -> CID -> DASH tracks',
+      discovery,
+      cid,
+      quality: Number(payload.data.quality) || null,
+    },
+  };
+}
+
 export function createBilibiliExtractor({
   navigationTimeoutMs = 60_000,
-  discoveryTimeoutMs = 30_000,
 } = {}) {
   return Object.freeze({
     id: 'bilibili',
@@ -234,84 +220,43 @@ export function createBilibiliExtractor({
       return job?.url;
     },
 
-    async extract({ url, page } = {}) {
-      if (!page) throw codedError('browser_page_required', 'Bilibili extraction requires a browser page');
+    validateRequest(job) {
+      canonicalVideoUrl(job.url, extractBilibiliContentId(job.url));
+      requestQuality(job.selectionPolicy);
+      if (job.selectionPolicy?.subtitles) throw codedError('unsupported_mode', 'Bilibili subtitles are unsupported');
+    },
+
+    async extract({url, page, job, connection} = {}) {
       const bvid = extractBilibiliContentId(url);
       if (!bvid) throw codedError('content_id_unresolved', 'Unable to resolve the Bilibili BV ID');
       const canonicalUrl = canonicalVideoUrl(url, bvid);
-      const part = inputPartNumber(canonicalUrl);
-      const responseResult = page.waitForResponse(
-        (response) => matchesPlayInfoResponse(response, bvid),
-        { timeout: Math.min(discoveryTimeoutMs, 8_000) },
-      ).then(
-        (response) => ({ response }),
-        (error) => ({ error }),
-      );
-
-      const navigation = await page.goto(canonicalUrl, {
-        waitUntil: 'domcontentloaded',
-        timeout: navigationTimeoutMs,
-      });
-      const status = typeof navigation?.status === 'function' ? navigation.status() : null;
-      if (status != null && status >= 400) {
-        throw codedError('navigation_failed', `Bilibili navigation returned HTTP ${status}`);
+      const number = inputPartNumber(canonicalUrl);
+      const qn = requestQuality(job?.selectionPolicy);
+      if (!connection) {
+        if (!page) throw codedError('browser_page_required', 'Bilibili extraction requires a browser page');
+        const navigation = await page.goto(canonicalUrl, {waitUntil:'domcontentloaded', timeout:navigationTimeoutMs});
+        const status = navigation?.status?.();
+        if (status >= 400) throw codedError('navigation_failed', 'Bilibili navigation returned HTTP ' + status);
+        await page.evaluate(() => document.querySelector('video')?.pause());
       }
-
-      const { response, error: responseError } = await responseResult;
-      let payload;
-      let cid = null;
-      let discovery = 'browser-page-playurl-response';
-      if (response) {
-        try {
-          payload = await response.json();
-          cid = new URL(response.url()).searchParams.get('cid') ?? null;
-        } catch (error) {
-          throw codedError('playinfo_invalid', 'Bilibili playurl returned invalid JSON', { cause: error });
+      try {
+        const view = connection ? connection.view : await loadIndex(page, bvid);
+        const part = resolvePart(view, bvid, number);
+        if (connection && (connection.cid !== part.cid || connection.qn !== qn)) {
+          throw codedError('content_identity_mismatch', 'Unexpected Chrome track');
         }
-      } else {
-        try {
-          const fallback = await fetchPlayInfoFromPage(page, { bvid, part });
-          payload = fallback.payload;
-          cid = fallback.cid;
-          discovery = 'browser-page-playurl-api';
-        } catch (error) {
-          const access = await pageAccessState(page);
-          if (access.state !== 'ready') {
-            throw codedError(access.state, `Bilibili work is not ready: ${access.state}`, { cause: error });
-          }
-          throw codedError('playinfo_missing', 'Bilibili playurl response was not observed and explicit API fallback failed', {
-            cause: error,
-            responseError,
-          });
-        }
+        const payload = connection ? connection.payload : await loadTrack(page, bvid, part.cid, qn);
+        return makeManifest({bvid, canonicalUrl, payload, cid:String(part.cid), part,
+          requestHeaders:connection ? {accept:'*/*',referer:canonicalUrl} : await readPageRequestHeaders(page),
+          discovery:connection ? 'chrome-bilibili-playurl' : 'browser-page-playurl-api',
+          metadata:{title:view.title, description:view.desc}});
+      } catch (error) {
+        if (connection) throw error;
+        const access = await pageAccessState(page).catch(() => null);
+        if (access && access.state !== 'ready') throw codedError(access.state, 'Bilibili work is not ready: ' + access.state);
+        if (error.code) throw error;
+        throw codedError('playinfo_missing', 'Bilibili metadata or playback request failed');
       }
-      if (payload?.code !== 0 || !payload?.data) {
-        throw codedError('playinfo_failed', `Bilibili playurl failed: ${payload?.message ?? payload?.code ?? 'unknown'}`);
-      }
-
-      const requestHeaders = await readPageRequestHeaders(page);
-      const assets = dashAssets({ data: payload.data, requestHeaders });
-      if (!assets.some(({ kind }) => kind === 'video') || !assets.some(({ kind }) => kind === 'audio')) {
-        throw codedError('target_media_missing', 'Bilibili playurl has no usable DASH video and audio tracks');
-      }
-      const metadata = await readPageMetadata(page);
-      return {
-        schemaVersion: 1,
-        source: { site: 'bilibili', contentId: bvid, canonicalUrl },
-        content: {
-          kind: 'video',
-          title: cleanTitle(metadata?.title),
-          description: metadata?.description ?? null,
-          duration: Number(payload.data.timelength) > 0 ? Number(payload.data.timelength) / 1000 : null,
-        },
-        assets,
-        evidence: {
-          identityRule: 'input-bvid -> playurl request bvid -> DASH tracks',
-          discovery,
-          cid,
-          quality: Number(payload.data.quality) || null,
-        },
-      };
     },
   });
 }

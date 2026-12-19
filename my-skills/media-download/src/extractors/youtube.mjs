@@ -1,7 +1,3 @@
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-
-const runDefault = promisify(execFile);
 const fail = (code, message) => Object.assign(new Error(message), { code });
 
 export function resolveYouTubeUrl(value) {
@@ -20,53 +16,38 @@ export function resolveYouTubeUrl(value) {
   }
 }
 
-function isSubtitleUrl(value) {
-  try {
-    const url = new URL(value);
-    return url.protocol === 'https:' && !url.username && !url.password
-      && ['www.youtube.com', 'youtube.com'].includes(url.hostname)
-      && url.pathname === '/api/timedtext' && !url.searchParams.has('tlang');
-  } catch {
-    return false;
+function subtitleAssets(player, playback) {
+  const list = player.captions?.playerCaptionsTracklistRenderer;
+  if (!list?.captionTracks?.length) return [];
+  // The selected audio can be a dub. Prefer the original track (.4).
+  const audio = list.audioTracks ?? [];
+  const original = audio.find(track => track.audioTrackId?.endsWith('.4'))
+    ?? (audio.length === 1 ? audio[0] : undefined);
+  const candidates = [];
+  for (const track of list.captionTracks) {
+    if (!URL.canParse(track.baseUrl)) continue;
+    const url = new URL(track.baseUrl);
+    const params = url.searchParams;
+    const language = track.languageCode;
+    const automatic = track.kind === 'asr';
+    if (url.origin !== 'https://www.youtube.com' || url.pathname !== '/api/timedtext'
+        || params.has('tlang') || params.get('v') !== playback.contentId
+        || !language || params.get('lang') !== language || !track.vssId
+        || (params.get('kind') === 'asr') !== automatic) continue;
+    candidates.push({ language, automatic, id: track.vssId, name: params.get('name') ?? '' });
   }
-}
-
-export function youtubeManifestFromInfo(info, source) {
-  if (info?.id !== source.contentId || resolveYouTubeUrl(info.webpage_url)?.contentId !== source.contentId) {
-    throw fail('content_identity_mismatch', 'YouTube returned a different work');
-  }
-  if (info.entries || info._type === 'playlist' || info.is_live || info.is_upcoming) {
-    throw fail('unsupported_content', 'Only single public, non-live YouTube videos are supported');
-  }
-  const assets = [];
-  for (const [automatic, groups] of [[false, info.subtitles ?? {}], [true, info.automatic_captions ?? {}]]) {
-    for (const [key, formats] of Object.entries(groups)) {
-      const isOriginal = key.endsWith('-orig') || key === info.language;
-      if (automatic && !isOriginal) continue;
-      const format = formats.find(item => item.ext === 'vtt' && isSubtitleUrl(item.url));
-      if (!format) continue;
-      assets.push({
-        id: `subtitle-${automatic ? 'auto' : 'author'}-${key}`,
-        kind: 'subtitle',
-        format: 'vtt',
-        language: key.replace(/-orig$/, ''),
-        automatic,
-        isOriginal,
-        access: { mode: 'direct-http', url: format.url, requestHeaders: info.http_headers ?? {} },
-      });
-    }
-  }
-  if (!assets.length) throw fail('subtitles_unavailable', 'YouTube has no supported subtitle resources for this work');
-  return {
-    schemaVersion: 1,
-    source: { site: 'youtube', ...source },
-    ...(info.channel_id && info.channel ? {
-      author: { id: info.channel_id, nickname: info.channel, url: `https://www.youtube.com/channel/${info.channel_id}` },
-    } : {}),
-    content: { kind: 'video', title: info.title ?? '', description: info.description ?? '', duration: info.duration ?? null },
-    assets,
-    evidence: { discovery: 'yt-dlp-youtube-subtitles' },
-  };
+  const asr = candidates.filter(track => track.automatic);
+  const language = original?.audioTrackId?.split('.')[0]
+    ?? (asr.length === 1 && audio.length <= 1 ? asr[0].language : undefined);
+  return candidates.flatMap(track => {
+    const isOriginal = language === track.language || language?.startsWith(track.language + '-') === true;
+    if (track.automatic && !isOriginal) return [];
+    return [{
+      id: 'subtitle-' + track.id, kind: 'subtitle', format: 'vtt',
+      language: track.language, automatic: track.automatic, isOriginal,
+      access: { ...playback, caption: track },
+    }];
+  });
 }
 
 export function youtubeManifestFromPlayer(player, source) {
@@ -137,45 +118,23 @@ async function readPlayer(page, source) {
   }
 }
 
-async function readSubtitleInfo(run, source) {
-  let stdout;
-  try {
-    ({ stdout } = await run('yt-dlp', [
-      '--ignore-config', '--skip-download', '--dump-single-json', '--no-playlist',
-      '--no-warnings', '--no-check-formats', '--ignore-no-formats-error',
-      '--socket-timeout', '20', '--retries', '0', source.canonicalUrl,
-    ], { encoding: 'utf8', timeout: 120_000, maxBuffer: 32 * 1024 * 1024 }));
-  } catch (error) {
-    if (error.code === 'ENOENT') throw fail('dependency_missing', 'YouTube subtitle extraction requires yt-dlp on PATH');
-    throw fail('youtube_extraction_failed', 'Unable to resolve subtitles for this public video');
-  }
-  try {
-    return JSON.parse(stdout);
-  } catch {
-    throw fail('youtube_response_invalid', 'yt-dlp returned invalid subtitle metadata');
-  }
-}
-
-export function createYouTubeExtractor({ run = runDefault, getPlayer = readPlayer } = {}) {
+export function createYouTubeExtractor({ getPlayer = readPlayer } = {}) {
   return Object.freeze({
     id: 'youtube',
+    playbackLabel: 'youtube-browser-playback',
     browserCapability: 'visible-required',
     matches: url => resolveYouTubeUrl(url) !== null,
-    requiresBrowser: ({ job }) => !job?.selectionPolicy?.omitVideo,
     async extract({ url, job, page } = {}) {
       const source = resolveYouTubeUrl(url);
       if (!source) throw fail('unsupported_url', 'Expected one public YouTube video URL');
       const policy = job?.selectionPolicy;
-      const subtitles = policy?.subtitles
-        ? youtubeManifestFromInfo(await readSubtitleInfo(run, source), source)
-        : null;
-      if (policy?.omitVideo) {
-        if (!subtitles) throw fail('unsupported_mode', 'Omitting YouTube video requires a subtitle request');
-        return subtitles;
+      if (policy?.omitVideo && !policy.subtitles) {
+        throw fail('unsupported_mode', 'Omitting YouTube video requires a subtitle request');
       }
-      const video = youtubeManifestFromPlayer(await getPlayer(page, source), source);
-      if (subtitles) video.assets.push(...subtitles.assets);
-      return video;
+      const player = await getPlayer(page, source);
+      const manifest = youtubeManifestFromPlayer(player, source);
+      if (policy?.subtitles) manifest.assets.push(...subtitleAssets(player, manifest.assets[0].access));
+      return manifest;
     },
   });
 }

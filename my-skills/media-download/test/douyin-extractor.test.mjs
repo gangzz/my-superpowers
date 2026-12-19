@@ -79,6 +79,7 @@ function rawRenderDataPage({ contentId, targetUrl }) {
       comment_count: 98,
       share_count: 76,
       play_count: 999999,
+      download_count: '0',
     },
     video: {
       width: 1080,
@@ -288,7 +289,7 @@ test('Extractor 只使用目标 RENDER_DATA 中的资源且运行时不依赖 Ne
   assert.equal(manifest.evidence.identityRule, 'content-id -> RENDER_DATA target -> target video URLs');
 });
 
-test('Extractor 从目标 RENDER_DATA 提取作者、完整文案、标签和互动快照但忽略播放量', async () => {
+test('Extractor 从目标 RENDER_DATA 提取作者、完整文案、标签和互动快照并保留明确的零值', async () => {
   const contentId = '7681531359059365171';
   const targetUrl = 'https://v3.douyinvod.com/video/tos/cn/render-data-key';
   const extractor = createDouyinExtractor({ discoveryTimeoutMs: 10, pollIntervalMs: 1 });
@@ -314,6 +315,7 @@ test('Extractor 从目标 RENDER_DATA 提取作者、完整文案、标签和互
     favoriteCount: 210,
     commentCount: 98,
     shareCount: 76,
+    playCount: 999999,
+    downloadCount: 0,
   });
-  assert.equal(Object.hasOwn(manifest.engagement, 'playCount'), false);
 });

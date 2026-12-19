@@ -13,7 +13,7 @@
 - 访问状态检测：`ready | login_required | captcha | unavailable`
 - 人工处理入口：
 - 必须遵循的入口链路：
-- 支持的 Transport 模式：
+- 支持的 Fetcher 模式：
 
 ## 已确认决策
 

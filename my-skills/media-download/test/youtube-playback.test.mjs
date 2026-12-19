@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { createExtractorRegistry } from '../src/core/registry.mjs';
 import { createDownloadExecutor } from '../src/runtime/download-executor.mjs';
-import { coversPacketTimeline } from '../src/transports/youtube-playback.mjs';
+import { coversPacketTimeline } from '../src/fetchers/youtube-playback.mjs';
 import { createYouTubeExtractor, parseWatchPlayer, youtubeManifestFromPlayer } from '../src/extractors/youtube.mjs';
 
 const contentId = 'abcdefghijk';
@@ -16,20 +16,19 @@ const player = {
   videoDetails: { videoId: contentId, lengthSeconds: '22', title: 'Fixture' },
 };
 
-test('YouTube video uses the visible job page and the browser playback transport', async t => {
-  const directory = mkdtempSync(join(tmpdir(), 'youtube-transport-test-'));
+test('YouTube video uses the visible job page and the browser playback fetcher', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'youtube-fetcher-test-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const page = {};
   const extractor = createYouTubeExtractor({
-    run() { assert.fail('video download must not use yt-dlp'); },
     getPlayer(actualPage) { assert.equal(actualPage, page); return player; },
   });
   const registry = createExtractorRegistry([extractor]);
   const executor = createDownloadExecutor({
     registry,
     outputDirectory: directory,
-    youtubePlaybackTransport: {
-      transfer({ page: playbackPage, access, partialPath }) {
+    playbackFetcher: {
+      fetch({ page: playbackPage, access, partialPath }) {
         assert.equal(playbackPage, page);
         assert.equal(access.mode, 'browser-playback');
         assert.equal(access.url, url);
@@ -42,7 +41,7 @@ test('YouTube video uses the visible job page and the browser playback transport
   const job = { url };
   assert.equal(executor.requiresBrowser({ job }), true);
   assert.equal(executor.prefersHeadless({ job }), false);
-  assert.equal(executor.requiresBrowser({ job: { url, selectionPolicy: { subtitles: true, omitVideo: true } } }), false);
+  assert.equal(executor.requiresBrowser({ job: { url, selectionPolicy: { subtitles: true, omitVideo: true } } }), true);
   const result = await executor.executeDownload({ job, page });
   const record = JSON.parse(readFileSync(result.sourcePath, 'utf8'));
   assert.deepEqual(record.access, {

@@ -6,6 +6,26 @@ function requireHttpUrl(value) {
   return url.toString();
 }
 
+function fail(code, message) {
+  throw Object.assign(new Error(message), {code});
+}
+
+export function createSessionSelector(registry, chromeSessions = new Map()) {
+  return function resolveRequest(job) {
+    if (job.requiresResubmit || job.parts != null) fail('resubmit_urls', 'Submit each URL separately');
+    const extractor = registry.match(job.url);
+    extractor.validateRequest?.(job);
+    if (job.profile === 'chrome') {
+      const connect = chromeSessions.get(extractor.id);
+      if (!connect) fail('unsupported_profile', 'This extractor cannot use personal Chrome');
+      return {extractor, connect, requiresBrowser:false};
+    }
+    if (job.profile && job.profile !== 'skill') fail('unsupported_profile', 'Unknown browser profile');
+    return {extractor, requiresBrowser:extractor.requiresBrowser?.({job}) ??
+      extractor.browserCapability !== 'no-browser'};
+  };
+}
+
 export class BrowserSession {
   constructor({ driver = null, profilePath, executablePath = null, launchOptions = {} } = {}) {
     if (!profilePath) throw new TypeError('profilePath is required');

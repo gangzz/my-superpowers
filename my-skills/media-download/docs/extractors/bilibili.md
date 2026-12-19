@@ -9,20 +9,24 @@
 ## 当前能力
 
 - 浏览器能力：`visible-required`。无头模式已用于开发期多样本验证，但尚未完成与默认可见 Profile 的完整等价性门槛，因此不升级能力声明。
-- Profile 使用方式：`default-shared`。
+- 独立配置为默认方式。日常 Chrome 通过[单次交接](../chrome-profile.md)提供分 P 和轨道。
 - 访问状态检测：识别 `captcha`、明确的 `login_required` 与 `unavailable`；普通页面上的登录推广文案不等于下载必须登录。
 - 人工处理入口：原始作品 URL。
-- 必须遵循的入口链路：从输入解析目标 BV 号，导航到去除跟踪参数后的规范视频页；导航前注册精确的 `x/player/wbi/playurl` 响应等待，只接受查询参数 `bvid` 与目标一致的响应。共享 Context 的后续页面未发出新响应时，使用页面会话调用公开 `x/web-interface/view` 和 `x/player/playurl`，按 `p` 选择目标 CID 并重新校验 BV 号。
-- 支持的 Transport 模式：`browser-session`。DASH 视频轨与音频轨分别传输并无损封装；同一轨道按 `baseUrl`、`backupUrl` 顺序回退。
+- 所有页面先从公开 `x/web-interface/view` 核实 BV 号与目标页码，再用对应 CID 请求 `x/player/playurl`。未指定页码时取第一段。
+- 独立配置使用 `browser-session`，日常 Chrome 的短期链接由无 Cookie 的 `direct-http` 传输。DASH 视频轨与音频轨分别传输并无损封装；同一轨道按 `baseUrl`、`backupUrl` 顺序回退。
+
+## 分 P 与画质
+
+[分 P 解析](../../src/extractors/bilibili-parts.mjs) 按页面序号和 CID 核对身份，不按作者标签排序。显式指定 4K 请求 qn=120，1080p 请求 qn=80。最低档是可交付视频中像素数最小的规格。选择档位后按编码尺寸验收。
 
 ## 已确认决策
 
-- 当前网页首次访问会正常发出 `x/player/wbi/playurl` 请求，但页面水合后不保证保留 `window.__playinfo__` 或 `window.__INITIAL_STATE__`；同一 Context 的后续任务页面可以正常播放却不再产生新的 `playurl` 网络事件。生产 Extractor 优先等待目标响应，未观察到响应时通过页面会话显式调用公开接口；两条路径都不读取开发探针结果，也不依赖已被页面清理的全局变量。
-- 目标绑定使用三段证据：输入 BV 号、`playurl` 请求查询参数中的 BV 号、响应中的 DASH 轨道。其他作品的并发响应不能成为候选。
-- `data.quality` 表示当前播放器清晰度；同一清晰度下的多个编码轨道都标记为当前候选，由共享 Selector 按既有规则选择。
+- 仅使用显式接口，不采纳页面并发的播放响应。相同 BV 下其他页面的 CID 可能不同。
+- 每个输入 URL 只交付一个视频。多个输入分别入队。调用者决定如何组合。
+- `data.quality` 表示本次播放接口返回的清晰度；同一清晰度下的多个编码轨道都标记为当前候选，由共享 Selector 按既有规则选择。
 - `data.dash.video` 与 `data.dash.audio` 是分离轨道。Extractor 不伪造合并资源；共享后处理器用 `ffmpeg -c copy` 封装为 MP4，并由 `ffprobe` 验证视频轨、音频轨、尺寸、时长和大小。
 - 媒体访问材料只存在于内存 Manifest 和 DownloadPlan；来源记录不保存签名 URL、备用地址、Cookie 或完整请求头。
-- B 站返回的边缘主地址可能失败而备用地址可用。`BrowserSessionTransport` 对每个地址独立从字节 0 开始，失败时清理本次 partial，再尝试下一个地址。
+- B 站返回的边缘主地址可能失败而备用地址可用。`BrowserSessionFetcher` 对每个地址独立从字节 0 开始，失败时清理本次 partial，再尝试下一个地址。
 - 标准 BV 分享链接中的 `share_source`、`vd_source`、`spm_id_from` 等参数只用于入口识别，不进入规范 URL 或来源记录；多 P 页面只保留决定目标分集的 `p` 参数。
 
 ## 实机证据
@@ -46,5 +50,5 @@
 ## 待验证事项
 
 - 默认持久化 Profile 在可见模式与无头模式下的完整等价性，包括登录状态、当前清晰度、传输、任务清理和进程归属。
-- 多 P 视频的 `p` 参数与 `cid` 是否需要提升为来源身份的一部分。
+- 日常 Chrome 的实际登录状态、不同用户权限和浏览器控制器兼容性需要单独验证。
 - B 站短链是否应在浏览器导航前解析并纳入同一 Extractor。

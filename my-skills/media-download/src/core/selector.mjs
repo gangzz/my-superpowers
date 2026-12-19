@@ -1,7 +1,7 @@
 import { validateManifest } from './contracts.mjs';
 
 export const DEFAULT_SELECTION_POLICY = Object.freeze({
-  videoQuality: 'current',
+  videoQuality: 'lowest',
   targetHeight: null,
   preferCombined: true,
   requireAudio: true,
@@ -59,18 +59,10 @@ function rankVideo(candidates, policy) {
       || a.id.localeCompare(b.id)
     ));
   }
-  if (policy.videoQuality === 'target') {
-    return [...candidates].sort((a, b) => {
-      const aHeight = a.height ?? 0;
-      const bHeight = b.height ?? 0;
-      const aDistance = Math.abs(aHeight - policy.targetHeight);
-      const bDistance = Math.abs(bHeight - policy.targetHeight);
-      return aDistance - bDistance || bHeight - aHeight || (a.bitrate ?? 0) - (b.bitrate ?? 0);
-    });
-  }
   const direction = policy.videoQuality === 'highest' ? -1 : 1;
   return [...candidates].sort((a, b) => (
-    direction * (resolution(a) - resolution(b))
+    Number(resolution(b) > 0) - Number(resolution(a) > 0)
+    || direction * (resolution(a) - resolution(b))
     || direction * ((a.bitrate ?? 0) - (b.bitrate ?? 0))
     || a.id.localeCompare(b.id)
   ));
@@ -84,7 +76,7 @@ function rankAudio(candidates, policy) {
       || a.id.localeCompare(b.id)
     ));
   }
-  const direction = policy.videoQuality === 'highest' ? -1 : 1;
+  const direction = ['highest','target'].includes(policy.videoQuality) ? -1 : 1;
   return [...candidates].sort((a, b) => (
     direction * ((a.bitrate ?? 0) - (b.bitrate ?? 0)) || a.id.localeCompare(b.id)
   ));
@@ -107,22 +99,28 @@ function selectPrimaryAssets(manifest, overrides = {}) {
     return Object.freeze({ assets: [audio], postprocess: [], policy });
   }
 
-  const videoCandidates = manifest.assets.filter(hasVideo);
-  const combined = videoCandidates.filter(hasAudio);
-  if (policy.preferCombined && combined.length > 0) {
-    return Object.freeze({ assets: [rankVideo(combined, policy)[0]], postprocess: [], policy });
+  const audio = manifest.assets.filter(a => a.kind === 'audio' && hasAudio(a));
+  let candidates = manifest.assets.filter(a => hasVideo(a) &&
+    (!policy.requireAudio || hasAudio(a) || (policy.allowMux && audio.length)));
+  if (policy.videoQuality === 'target') {
+    candidates = candidates.filter(a => (a.qualityHeight ?? a.height) === policy.targetHeight);
+    if (!candidates.length) {
+      throw Object.assign(new Error('Requested video quality is not available: ' + policy.targetHeight + 'p'),
+        { code:'quality_unavailable' });
+    }
   }
-
-  const selectedVideo = rankVideo(videoCandidates, policy)[0];
+  const ranked = rankVideo(candidates, policy);
+  const best = ranked[0];
+  // Prefer a complete stream only within the chosen resolution.
+  const selectedVideo = (policy.preferCombined && ranked.find(a =>
+    hasAudio(a) && resolution(a) === resolution(best) &&
+    (policy.videoQuality !== 'current' || Boolean(a.isCurrent) === Boolean(best.isCurrent)))) || best;
   if (!selectedVideo) throw new Error('Video post has no video asset');
   if (!policy.requireAudio || hasAudio(selectedVideo)) {
     return Object.freeze({ assets: [selectedVideo], postprocess: [], policy });
   }
   if (!policy.allowMux) throw new Error('Video requires audio but muxing is disabled');
-  const selectedAudio = rankAudio(
-    manifest.assets.filter((asset) => asset.kind === 'audio' && hasAudio(asset)),
-    policy,
-  )[0];
+  const selectedAudio = rankAudio(audio, policy)[0];
   if (!selectedAudio) throw new Error('Video post has no usable audio asset');
   return Object.freeze({ assets: [selectedVideo, selectedAudio], postprocess: ['mux'], policy });
 }

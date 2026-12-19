@@ -1,81 +1,43 @@
 # my-superpowers
 
-一个面向个人工作流的简体中文 Skill 仓库：精选并调整 Superpowers 中有价值的 Skill，也托管自己创建的能力。
+一套按需使用的简体中文 Agent Skills。这里既有从 [Superpowers](https://github.com/obra/superpowers) 选用并调整的方法，也有为实际工作开发的工具。可以只安装一项能力，无需启用整套插件。
 
-## 为什么有这个项目
+**[按任务查找 Skill](docs/README.md#技能索引)** · [开发与验证](docs/README.md#开发流程) · [Agent 维护规则](AGENTS.md)
 
-[Superpowers](https://github.com/obra/superpowers) 中有很多经过实践打磨的优秀 Skill，但整套 Plugin 更偏向全面、强制地执行工作流。对我而言，这种平衡点并不合适：一些原本可以直接完成的任务，也会因为 Skill 的主动介入而增加判断、沟通和执行成本。
+## 为什么按需使用
 
-这个项目希望重新平衡方法的完整性和实际执行效率，而不是否定 Superpowers 的方法。对于选中的上游 Skill，我会先理解并将其中文化，再根据个人工作方式进行调整。调用策略也从“满足条件就主动执行”，改为“发现具体问题、明确收益且成本合理时克制地建议”，是否真正调用由用户决定。
+有些任务值得先梳理需求、设计测试，再动手实现。有些任务只要拿到一个文件就能完成。这里把有用的方法拆成独立 Skill，让人和 Agent 能按任务选择步骤。上游项目独立维护，个人调整和原创代码都放在 [my-skills/](my-skills/)。
 
-随着使用和演进，我也会创建自己的 Skill。Skill 可以携带完成任务所需的运行代码、依赖声明和开发工具；是否需要 Plugin 取决于平台级交付边界，而不是有没有代码。
+## 从一个任务开始
 
-这个项目不是 Superpowers 的 fork，不追求完整翻译或替代上游，也不是面向所有人的通用能力集。上游仓库只作为持续更新的来源；个人修改与上游源码隔离，经过确认后在本机生成稳定发布快照。
+要把一条中文视频转成带时间码的稿子，可以一次说清两个步骤。
 
-## 项目来源与收录范围
+> 用 media-download 下载我给的 B 站链接，选 1080p。拿到文件后，用 asr-trans 转写中文，保留句子时间码。
 
-- **上游改造 Skill**：从 Superpowers 中逐个选择，保留有价值的方法，完成简体中文化，并按个人工作流调整调用方式和行为。
-- **个人原创能力**：从自己的真实需求出发创建；需要运行代码或依赖时直接随所属 Skill 维护。
+[media-download](my-skills/media-download/SKILL.md) 交付经过校验的媒体文件。[asr-trans](my-skills/asr-trans/SKILL.md) 接收本地文件，输出带时间信息的 JSON。只需要视频时，调用第一项即可。
 
-本仓库不会安装整套 Superpowers Plugin。每个独立 Skill 都单独选择、验证和安装。
+默认由用户决定调用哪些 Skill。Agent 可以说明具体收益和成本，等用户同意后再调用。已授权的自动调用范围见各自的 `SKILL.md` 和平台配置。
 
-## 使用与安装
+## 确认本机用的是哪一版
 
-```bash
+在仓库根目录运行以下命令。
+
+```sh
 npm run skills:list
-npm run skill:install -- <skill-name>...
 ```
 
-第一个命令查看全部 Skill 的草稿、发布快照和平台安装状态。第二个命令逐个验证一个或多个开发版，生成或刷新 `published-skills/` 中的本机稳定快照，再安装指定 Skill；日常使用不直接安装开发目录。
+先看 `INSTALLED` 确认安装平台，再看 `PUBLISHED` 确认本机快照版本。`DRAFT` 显示 `new` 表示只有开发版，`changed` 表示开发内容或快照校验有差异。修改源码后，已安装的版本保持不变，直到再次安装。
 
-Skill 默认由用户明确调用。Agent 只有在能说明具体问题、预期收益和主要成本时才可以建议；建议不等于调用。单个 Skill 如有经过授权的例外，以其 `SKILL.md` 和平台配置为准。
+例如，要把开发版的 `media-download` 安装到本机 Codex，先预览差异。确认后再执行第二条命令。
 
-如果 Skill 含有 `package.json` 与锁文件，安装命令会从锁文件重建本机运行依赖；`node_modules/` 不进入发布内容。
-
-## 目录结构
-
-```text
-my-superpowers/
-├── README.md                       # 项目说明和使用入口
-├── AGENTS.md                       # Agent 维护本仓库时必须遵守的规则
-├── CLAUDE.md -> AGENTS.md          # Claude Code 共用同一套规则
-├── package.json                    # 查看、安装和更新上游的命令
-├── scripts/skills.mjs              # Skill 状态、快照生成与安装脚本
-├── my-skills/
-│   ├── <skill-name>/               # 开发和调试中的个人 Skill
-│   └── decisions/
-│       └── <skill-name>/           # 对应 Skill 的个人决策记录
-├── published-skills/
-│   └── <skill-name>/               # 本机生成且被 Git 忽略的稳定运行快照
-└── upstream/
-    └── superpowers/                # 独立的上游 Git 仓库，已被忽略
+```sh
+npm run skill:install -- media-download --target=codex --dry-run
+npm run skill:install -- media-download --target=codex
 ```
 
-## 开发与安装
+环境要求、其他平台和换机步骤见[项目开发指南](docs/README.md#开发流程)。安装只更新本机，不会提交或推送 Git。
 
-```bash
-npm run upstream:update
-npm run skill:install -- <skill-name>...
-```
+## 人和 Agent 从哪里读起
 
-- `upstream:update`：以 fast-forward 方式更新 Superpowers 上游仓库。
-- `skill:install`：逐个展示开发版与发布快照差异、验证开发版、生成或刷新发布快照，再安装到各自 `.source` 指定的平台。使用 `--dry-run` 可以只验证和预览整批 Skill。
-
-具体维护规则由 [`AGENTS.md`](./AGENTS.md) 约束。以上命令不会自动提交或推送 Git。
-
-`published-skills/` 不上传。换电脑时只同步 Git 中的源码，然后在新电脑本地执行：
-
-```bash
-git pull
-npm run skill:install -- <skill-name>...
-```
-
-不同电脑的本机日期版本可能不同；运行内容是否一致以 `.release` 的 `content_sha256` 为准。安装目标由开发版 `.source` 中的 `targets` 重建。
-
-## 已收录的能力
-
-- [`using-superpowers`](./my-skills/using-superpowers/)：自动进行克制的 Skill 检查，只在收益明确时建议，并保留用户对实际调用的决定权。
-- [`brainstorming`](./my-skills/brainstorming/)：通过克制的澄清和方案比较，把想法收敛为可执行的设计决策。
-- [`media-download`](./my-skills/media-download/)：下载并验证用户指定的单个公开媒体作品；当前生产支持抖音和 B 站公开视频。
-
-具体行为、调用方式和发布信息请进入对应 Skill 目录查看，不在本页重复维护。
+- **使用现有功能**　从[技能索引](docs/README.md#技能索引)找到对应的 `SKILL.md`。索引链接指向开发版，执行已安装的 Skill 时以本机安装入口为准。
+- **修改或排查功能**　先读 [AGENTS.md](AGENTS.md) 和[项目开发指南](docs/README.md)，再进入对应的架构、测试或决策记录。

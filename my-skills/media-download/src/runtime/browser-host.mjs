@@ -16,6 +16,7 @@ export class BrowserHost {
   constructor({
     store,
     session,
+    closeExternal = () => {},
     acquireLock,
     executeDownload,
     requiresBrowser,
@@ -35,6 +36,7 @@ export class BrowserHost {
     if (!Number.isFinite(manualTimeoutMs) || manualTimeoutMs <= 0) throw new TypeError('manualTimeoutMs must be positive');
     this.store = store;
     this.session = session;
+    this.closeExternal = closeExternal;
     this.acquireLock = acquireLock;
     this.executeDownload = executeDownload;
     this.requiresBrowser = requiresBrowser;
@@ -59,6 +61,10 @@ export class BrowserHost {
             const error = new Error('open_browser requires a failed download job');
             error.code = 'job_not_failed';
             throw error;
+          }
+          if (job.profile === 'chrome') {
+            throw Object.assign(new Error('Use the requested Chrome profile, not the Skill browser'),
+              {code:'chrome_profile_required'});
           }
           url = await this.resolveManualEntry({ job });
         }
@@ -168,6 +174,7 @@ export class BrowserHost {
       }
     } finally {
       try {
+        this.closeExternal();
         await this.session.close();
       } catch (error) {
         closeError = error;

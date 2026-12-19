@@ -50,13 +50,13 @@ async function openExclusiveWriteStream(path) {
   return stream;
 }
 
-export class BrowserPageTransport {
+export class BrowserPageFetcher {
   constructor({ maxBytes = 2 * 1024 * 1024 * 1024, maxChunkBytes = 128 * 1024 } = {}) {
     this.maxBytes = positiveInteger(maxBytes, 'maxBytes');
     this.maxChunkBytes = positiveInteger(maxChunkBytes, 'maxChunkBytes');
   }
 
-  async transfer({ page, access, partialPath } = {}) {
+  async fetch({ page, access, partialPath } = {}) {
     if (!page || typeof page.exposeBinding !== 'function' || typeof page.evaluate !== 'function') {
       throw new TypeError('page with exposeBinding and evaluate is required');
     }

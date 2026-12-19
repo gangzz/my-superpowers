@@ -1,3 +1,4 @@
+import { fetchCaptions } from './youtube-captions.mjs';
 import { execFile, spawn } from 'node:child_process';
 import { appendFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -151,15 +152,20 @@ export function coversPacketTimeline(packets, duration) {
   return Math.abs(coveredTo - duration) < Math.min(END_TOLERANCE, duration * 0.03);
 }
 
-export class YouTubePlaybackTransport {
+export class YouTubePlaybackFetcher {
   constructor({ ffmpegPath = 'ffmpeg', ffprobePath = 'ffprobe', run = exec } = {}) {
     this.ffmpegPath = ffmpegPath;
     this.ffprobePath = ffprobePath;
     this.run = run;
   }
 
-  async transfer({ page, access, partialPath }) {
-    if (!page) throw fail('browser_page_required', 'YouTube playback transport needs the visible job page');
+  async fetch({ page, access, partialPath }) {
+    if (!/^[A-Za-z0-9_-]{11}$/.test(access.contentId) ||
+        access.url !== 'https://www.youtube.com/watch?v=' + access.contentId) {
+      throw fail('content_identity_mismatch', 'Expected a canonical YouTube playback URL');
+    }
+    if (!page) throw fail('browser_page_required', 'YouTube playback fetcher needs the visible job page');
+    if (access.caption) return fetchCaptions({ page, access, partialPath });
     const directory = mkdtempSync(join(dirname(partialPath), '.youtube-playback-'));
     const tracks = new Map();
     let bytes = 0;

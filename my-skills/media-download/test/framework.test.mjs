@@ -39,11 +39,11 @@ test('default policy chooses the lowest combined audio-video asset', () => {
   assert.deepEqual(selected.postprocess, []);
 });
 
-test('default policy chooses the current combined stream before another resolution', () => {
+test('explicit current chooses the current combined stream before another resolution', () => {
   const selected = selectAssets(manifest('video', [
     { id: 'combined-low', kind: 'video', width: 540, height: 960, bitrate: 700, tracks: { video: true, audio: true }, access: direct },
     { id: 'combined-current', kind: 'video', width: 1080, height: 1920, bitrate: 2000, isCurrent: true, tracks: { video: true, audio: true }, access: direct },
-  ]));
+  ]), {videoQuality:'current'});
   assert.deepEqual(selected.assets.map(({ id }) => id), ['combined-current']);
   assert.equal(selected.policy.videoQuality, 'current');
 });
@@ -58,7 +58,7 @@ test('separate lowest video and audio assets are selected only when no combined 
   assert.deepEqual(selected.assets.map(({ id }) => id), ['video-low', 'audio']);
   assert.deepEqual(selected.postprocess, ['mux']);
   const plan = createDownloadPlan({ manifest: sourceManifest, selection: selected });
-  assert.deepEqual(plan.transfers.map(({ transport }) => transport), ['NodeHttpTransport', 'BrowserSessionTransport']);
+  assert.deepEqual(plan.transfers.map(item => item.access.mode), ['direct-http', 'browser-session']);
 });
 
 test('image posts return the complete ordered set without user media arguments', () => {
@@ -106,7 +106,7 @@ test('登录状态由 Extractor 按需检测', async () => {
   assert.deepEqual(await detectExtractorAccess(loginExtractor, {}), { state: 'login_required' });
 });
 
-test('Manifest 接受作品作者、发布内容和非播放量互动数据', () => {
+test('Manifest 接受作品作者、发布内容和可选互动数据', () => {
   const sourceManifest = manifest('video', [{
     id: 'combined',
     kind: 'video',
@@ -129,13 +129,24 @@ test('Manifest 接受作品作者、发布内容和非播放量互动数据', ()
     favoriteCount: 3,
     commentCount: 4,
     shareCount: 5,
+    playCount: 100,
+    downloadCount: 0,
   };
   assert.equal(validateManifest(sourceManifest), sourceManifest);
   assert.throws(
     () => validateManifest({
       ...sourceManifest,
-      engagement: { ...sourceManifest.engagement, playCount: 100 },
+      engagement: { ...sourceManifest.engagement, unverifiedCount: 100 },
     }),
-    /engagement\.playCount is not supported/,
+    /engagement\.unverifiedCount is not supported/,
   );
+});
+
+test('invalid count values cannot enter public metadata', () => {
+  const source = manifest('video', [{id:'v',kind:'video',access:direct}]);
+  for (const key of ['playCount','downloadCount']) {
+    for (const value of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1, 'unknown']) {
+      assert.throws(() => validateManifest({...source, engagement:{[key]:value}}), /non-negative safe integer/);
+    }
+  }
 });

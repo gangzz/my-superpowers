@@ -1,4 +1,4 @@
 source=original
 commit=none
-summary=YouTube 单作品视频使用可见 Chrome 播放分段并验证全片，保留独立 VTT 字幕与其他站点现有路径
+summary=各站点通过浏览器发现资源，Selector 选择画质和字幕，Fetcher 按访问方式取文件。每个 URL 独立入队，支持指定浏览器身份
 targets=codex

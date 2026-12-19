@@ -81,9 +81,9 @@ async function streamResponse({ response, writer, maximumBytes, bytesWritten }) 
   return received;
 }
 
-async function transferFromUrl({
-  context,
-  page,
+async function fetchFromUrl({
+  cookiesFor,
+  pageUrl,
   access,
   mediaUrl,
   partialPath,
@@ -91,28 +91,41 @@ async function transferFromUrl({
   maxBytes,
   requestBytes,
 }) {
-  const cookies = await context.cookies(mediaUrl);
+  const cookies = cookiesFor ? await cookiesFor(mediaUrl) : [];
   const cookie = cookies.map(({ name, value }) => `${name}=${value}`).join('; ');
   const referer = access.requestHeaders?.referer
-    ?? (typeof page?.url === 'function' ? page.url() : null);
+    ?? pageUrl;
   const writer = await openExclusiveWriteStream(partialPath);
   let writerFailure = null;
   let completed = false;
   let bytesWritten = 0;
   let offset = 0;
   let requests = 0;
+  let totalBytes;
   writer.on('error', (error) => { writerFailure = error; });
 
   try {
     while (true) {
       const rangeEnd = Math.min(offset + requestBytes - 1, maxBytes - 1);
       const range = `bytes=${offset}-${rangeEnd}`;
-      const response = await fetchImpl(mediaUrl, {
-        method: 'GET',
-        redirect: 'follow',
-        headers: safeSessionHeaders(access.requestHeaders, { cookie, referer, range }),
-      });
-      requests += 1;
+      let response;
+      const attempts = access.retryRanges ? 3 : 1;
+      for (let attempt = 1; attempt <= attempts; attempt++) {
+        requests += 1;
+        try {
+          response = await fetchImpl(mediaUrl, {
+            method: 'GET',
+            redirect: access.rejectRedirects ? 'error' : 'follow',
+            headers: safeSessionHeaders(access.requestHeaders, { cookie, referer, range }),
+            ...(access.retryRanges ? {signal:AbortSignal.timeout(60000)} : {}),
+          });
+          if (response.status < 500 || attempt === attempts) break;
+          await response.body?.cancel();
+        } catch (err) {
+          if (attempt === attempts) throw err;
+        }
+        await new Promise(resolve => setTimeout(resolve, 250 * attempt));
+      }
       if (response.status !== 200 && response.status !== 206) {
         throw codedError('media_http_error', `Media fetch returned HTTP ${response.status}`, { status: response.status });
       }
@@ -133,9 +146,11 @@ async function transferFromUrl({
       }
 
       const contentRange = parseContentRange(response.headers.get('content-range'));
-      if (!contentRange || contentRange.start !== offset || contentRange.total > maxBytes) {
+      if (!contentRange || contentRange.start !== offset || contentRange.total > maxBytes ||
+          (totalBytes !== undefined && totalBytes !== contentRange.total)) {
         throw codedError('media_range_invalid', 'Media server returned an invalid Content-Range');
       }
+      totalBytes = contentRange.total;
       const expected = contentRange.end - contentRange.start + 1;
       const received = await streamResponse({ response, writer, maximumBytes: maxBytes, bytesWritten });
       if (received !== expected) {
@@ -164,21 +179,16 @@ async function transferFromUrl({
   }
 }
 
-export class BrowserSessionTransport {
-  constructor({
-    maxBytes = 2 * 1024 * 1024 * 1024,
-    requestBytes = 8 * 1024 * 1024,
-    fetchImpl = globalThis.fetch,
-  } = {}) {
-    this.maxBytes = positiveInteger(maxBytes, 'maxBytes');
-    this.requestBytes = positiveInteger(requestBytes, 'requestBytes');
-    if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl must be a function');
-    this.fetch = fetchImpl;
-  }
+export function createRangeFetch({
+  maxBytes = 2 * 1024 * 1024 * 1024,
+  requestBytes = 8 * 1024 * 1024,
+  fetchImpl = globalThis.fetch,
+} = {}) {
+  positiveInteger(maxBytes, 'maxBytes');
+  positiveInteger(requestBytes, 'requestBytes');
+  if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl must be a function');
 
-  async transfer({ context, page, access, partialPath } = {}) {
-    if (!context || typeof context.cookies !== 'function') throw new TypeError('browser context is required');
-    if (access?.mode !== 'browser-session') throw new TypeError('access.mode must be browser-session');
+  return async function fetchRanges({access, partialPath, cookiesFor, pageUrl}) {
     if (typeof partialPath !== 'string' || partialPath.trim() === '') throw new TypeError('partialPath is required');
 
     const mediaUrls = [...new Set([access.url, ...(access.fallbackUrls ?? [])].map(httpUrl))];
@@ -186,15 +196,15 @@ export class BrowserSessionTransport {
     let lastError = null;
     for (const mediaUrl of mediaUrls) {
       try {
-        const result = await transferFromUrl({
-          context,
-          page,
+        const result = await fetchFromUrl({
+          cookiesFor,
+          pageUrl,
           access,
           mediaUrl,
           partialPath,
-          fetchImpl: this.fetch,
-          maxBytes: this.maxBytes,
-          requestBytes: this.requestBytes,
+          fetchImpl,
+          maxBytes,
+          requestBytes,
         });
         return Object.freeze({ ...result, requests: totalRequests + result.requests });
       } catch (error) {
@@ -203,5 +213,5 @@ export class BrowserSessionTransport {
       }
     }
     throw lastError ?? codedError('media_sources_empty', 'Media access has no usable URL');
-  }
+  };
 }

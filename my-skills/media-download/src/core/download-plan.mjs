@@ -1,10 +1,3 @@
-const TRANSPORTS = Object.freeze({
-  'direct-http': 'NodeHttpTransport',
-  'browser-session': 'BrowserSessionTransport',
-  'browser-page': 'BrowserPageTransport',
-  'browser-playback': 'YouTubePlaybackTransport',
-});
-
 export function createDownloadPlan({ manifest, selection }) {
   if (!manifest || !selection) throw new TypeError('manifest and selection are required');
   const selected = selection.assets.filter(asset => !selection.policy.omitVideo || asset.kind === 'subtitle');
@@ -15,7 +8,7 @@ export function createDownloadPlan({ manifest, selection }) {
     selectionPolicy: { ...selection.policy },
     transfers: selected.map((asset) => ({
       assetId: asset.id,
-      transport: TRANSPORTS[asset.access.mode],
+      kind: asset.kind,
       access: { ...asset.access },
     })),
     postprocess: selection.policy.omitVideo ? [] : [...selection.postprocess],
